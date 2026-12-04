@@ -89,6 +89,33 @@ static void tmproot_check(void) {
   close(fd);
 }
 
+/* Claude Code as root makes its temp folder through a held directory fd:
+   mkdir("/proc/self/fd/N/<name>"). Linux follows the fd link. */
+static void procfd_child_paths(void) {
+  long dfd = open("/tmp/claude-0/-tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  char p[128];
+  snprintf(p, sizeof p, "/proc/self/fd/%ld/pfd", dfd);
+  show("procfd mkdir(83) N/pfd", syscall(SYS_mkdir, p, 0700));
+  struct stat st;
+  show("procfd stat N/pfd", stat(p, &st));
+  snprintf(p, sizeof p, "/proc/self/fd/%ld/pfd/f", dfd);
+  long f = syscall(SYS_openat, AT_FDCWD, p, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  show("procfd openat(O_CREAT) N/pfd/f", f < 0 ? f : 0);
+  if (f >= 0) close(f);
+  show("procfd unlink N/pfd/f", syscall(SYS_unlink, p));
+  snprintf(p, sizeof p, "/proc/self/fd/%ld/pfd", dfd);
+  show("procfd rmdir N/pfd", syscall(SYS_rmdir, p));
+  snprintf(p, sizeof p, "/proc/self/fd/%ld/pfd2", dfd);
+  show("procfd mkdirat(258) N/pfd2", syscall(SYS_mkdirat, AT_FDCWD, p, 0700));
+  show("procfd rmdir N/pfd2", syscall(SYS_rmdir, p));
+  show("procfd mkdir bad fd 999/x", syscall(SYS_mkdir, "/proc/self/fd/999/x", 0700));
+  long ffd = open("/tmp/claude-0/-tmp/file", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+  snprintf(p, sizeof p, "/proc/self/fd/%ld/x", ffd);
+  show("procfd mkdir via file fd N/x", syscall(SYS_mkdir, p, 0700));
+  close(ffd);
+  close(dfd);
+}
+
 int main(void) {
   printf("uid=%d euid=%d\n", getuid(), geteuid());
   show("pidfd_open(self, 0)", syscall(SYS_pidfd_open, getpid(), 0));
@@ -116,6 +143,7 @@ int main(void) {
     close(fd);
   }
   tmproot_check();
+  procfd_child_paths();
   bun_realpath("main");
   { pthread_t t2; pthread_create(&t2, 0, thread_realpath, 0); pthread_join(t2, 0); }
   char *rp = realpath("/tmp/claude-0/-tmp", 0);

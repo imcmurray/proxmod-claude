@@ -1,6 +1,278 @@
+# native: fix Bun pidfd_open, cross-thread wait4 and /proc/self/fd/N/name
+# 
+# Fix three faults in native mode 3.
+# 
+# pidfd_open accepted only flags 0, but Bun passes PIDFD_NONBLOCK, so the
+# call got EPERM.
+# 
+# The native wait4 path matched view.parent against the caller's own task
+# id instead of its tgid, so Bun reaping a child on another thread got
+# ECHILD.
+# 
+# Ginux claimed mkdir("/proc/self/fd/N/<name>") (Claude Code's temp
+# directory when run as root) as a write into its read-only virtual /proc
+# and returned EPERM.
+# 
+# The flag, wait-parent and path rules are now helpers in ginux-core,
+# ginux-process and ginux-fs-policy. The tracee's path is read in aligned
+# words, so the reader touches no page the string does not reach. A closed
+# descriptor now gives ENOENT, a non-directory ENOTDIR and an overlong
+# joined path ENAMETOOLONG, as on Linux.
+# 
+# Tested with new unit tests in ginux-core, ginux-process and
+# ginux-fs-policy for the pidfd flags, the wait-parent rule and the path
+# parsing and joining. make check test-unit test-release-overflow
+# test-process-native passes. A guest probe matches the host for pidfd,
+# wait4, mkdir through /proc/self/fd/N/<name>, ENOENT for a closed
+# descriptor and ENOTDIR for a regular-file descriptor.
+# 
+# Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+# 
+
+diff --git a/crates/ginux-core/src/lib.rs b/crates/ginux-core/src/lib.rs
+index 374207e..0ea6280 100644
+--- a/crates/ginux-core/src/lib.rs
++++ b/crates/ginux-core/src/lib.rs
+@@ -429,6 +429,13 @@ pub const fn signal_driven_io(syscall: u64, request: u64, argument: u64) -> bool
+     }
+ }
+ 
++/// pidfd_open(2) flags native supervision admits: 0 or PIDFD_NONBLOCK
++/// (O_NONBLOCK, 0o4000), which Bun and libuv always pass.
++pub const fn pidfd_open_flags_allowed(flags: u64) -> bool {
++    const PIDFD_NONBLOCK: u64 = 0o4000;
++    flags & !PIDFD_NONBLOCK == 0
++}
++
+ pub const fn balanced_arguments_allowed(syscall: u64, arg0: u64, arg1: u64, arg2: u64) -> bool {
+     const O_ACCMODE: u64 = 3;
+     const O_CREAT: u64 = 0o100;
+@@ -1044,4 +1051,30 @@ mod tests {
+         msg[4..6].copy_from_slice(&2u16.to_ne_bytes());
+         assert_eq!(loopback_netlink_ack_index(&msg, &[7]), Ok(Some(0)));
+     }
++
++    #[test]
++    fn pidfd_open_admits_zero_and_nonblock() {
++        assert!(pidfd_open_flags_allowed(0));
++        assert!(pidfd_open_flags_allowed(0o4000));
++    }
++
++    #[test]
++    fn pidfd_open_refuses_named_flags() {
++        for flags in [1, 0o200, 0o2000000, 0o4000 | 1, 1 << 32] {
++            assert!(!pidfd_open_flags_allowed(flags), "flags {flags:#o}");
++        }
++    }
++
++    #[test]
++    fn pidfd_open_refuses_every_other_bit_alone_and_with_nonblock() {
++        for shift in 0..64 {
++            let bit = 1u64 << shift;
++            if bit == 0o4000 {
++                continue;
++            }
++            assert!(!pidfd_open_flags_allowed(bit), "bit {shift}");
++            assert!(!pidfd_open_flags_allowed(bit | 0o4000), "bit {shift}");
++        }
++        assert!(!pidfd_open_flags_allowed(u64::MAX));
++    }
+ }
+diff --git a/crates/ginux-fs-policy/src/lib.rs b/crates/ginux-fs-policy/src/lib.rs
+index a3053bc..7c44d52 100644
+--- a/crates/ginux-fs-policy/src/lib.rs
++++ b/crates/ginux-fs-policy/src/lib.rs
+@@ -9,6 +9,9 @@ use ginux_contract::Action;
+ 
+ pub const X86_64_AUDIT_ARCH: u32 = 0xc000_003e;
+ pub const ENOSYS: i32 = 38;
++pub const ENOENT: i32 = 2;
++pub const ENOTDIR: i32 = 20;
++pub const ENAMETOOLONG: i32 = 36;
+ pub const ABI_REFERENCE: &str =
+     "Linux v6.12 arch/x86/entry/syscalls/syscall_64.tbl plus Linux man-pages semantics";
+ 
+@@ -1788,6 +1791,55 @@ pub const fn nullable_path_snapshot_arguments(syscall: u64) -> u8 {
+     }
+ }
+ 
++/// Split "/proc/self/fd/N/rest" (no trailing NUL) into descriptor N and
++/// "/rest" (the remainder including its leading slash).
++/// Ok(None): not this form; the path is left to its usual handling.
++/// Err(ENOENT): the form matches but N can name no descriptor (as Linux).
++pub fn parse_proc_self_fd_child(path: &[u8]) -> Result<Option<(u32, &[u8])>, i32> {
++    let Some(tail) = path.strip_prefix(b"/proc/self/fd/") else {
++        return Ok(None);
++    };
++    let count = tail.iter().take_while(|byte| byte.is_ascii_digit()).count();
++    let (digits, rest) = tail.split_at(count);
++    if digits.is_empty() || rest.first() != Some(&b'/') {
++        return Ok(None);
++    }
++    // procfs name_to_int refuses a leading zero.
++    if digits.len() > 1 && digits[0] == b'0' {
++        return Err(ENOENT);
++    }
++    let mut fd = 0u32;
++    for digit in digits {
++        fd = fd
++            .checked_mul(10)
++            .and_then(|value| value.checked_add(u32::from(digit - b'0')))
++            .ok_or(ENOENT)?;
++    }
++    Ok(Some((fd, rest)))
++}
++
++/// `output[..base_len]` holds a descriptor's instance path (absolute).
++/// Append `rest` (from parse_proc_self_fd_child) and a NUL terminator;
++/// return the joined length without the NUL.
++pub fn join_proc_fd_child_path(
++    output: &mut [u8],
++    base_len: usize,
++    rest: &[u8],
++) -> Result<usize, i32> {
++    if base_len == 0 || base_len > output.len() || output[0] != b'/' {
++        return Err(ENOENT);
++    }
++    // A base of "/" contributes nothing: `rest` brings its own slash.
++    let base_len = if base_len == 1 { 0 } else { base_len };
++    let total = base_len.checked_add(rest.len()).ok_or(ENAMETOOLONG)?;
++    if total >= output.len() {
++        return Err(ENAMETOOLONG);
++    }
++    output[base_len..total].copy_from_slice(rest);
++    output[total] = 0;
++    Ok(total)
++}
++
+ pub const fn operation_family(operation: &Operation) -> OperationFamily {
+     match operation.owner {
+         Owner::DescriptorCore => OperationFamily::DescriptorIo,
+@@ -2492,4 +2544,119 @@ mod tests {
+             }
+         }
+     }
++
++    type Parsed = Result<Option<(u32, &'static [u8])>, i32>;
++
++    fn check(path: &'static [u8], expected: Parsed) {
++        let actual = parse_proc_self_fd_child(path);
++        assert_eq!(actual, expected, "{}", path.escape_ascii());
++    }
++
++    fn found(fd: u32, rest: &'static [u8]) -> Parsed {
++        Ok(Some((fd, rest)))
++    }
++
++    #[test]
++    fn errno_values_match_linux() {
++        assert_eq!((ENOENT, ENOTDIR, ENAMETOOLONG), (2, 20, 36));
++    }
++
++    #[test]
++    fn parse_splits_descriptor_and_rest() {
++        check(b"/proc/self/fd/3/x", found(3, b"/x"));
++        check(b"/proc/self/fd/0/x", found(0, b"/x"));
++        check(b"/proc/self/fd/10/x", found(10, b"/x"));
++        check(b"/proc/self/fd/4294967295/x", found(u32::MAX, b"/x"));
++        check(b"/proc/self/fd/3/", found(3, b"/"));
++        check(b"/proc/self/fd/3/a/", found(3, b"/a/"));
++        check(b"/proc/self/fd/3/a/b", found(3, b"/a/b"));
++        check(b"/proc/self/fd/3//a/../b", found(3, b"//a/../b"));
++    }
++
++    #[test]
++    fn parse_refuses_unnameable_descriptors_with_enoent() {
++        check(b"/proc/self/fd/007/x", Err(ENOENT));
++        check(b"/proc/self/fd/00/x", Err(ENOENT));
++        check(b"/proc/self/fd/4294967296/x", Err(ENOENT));
++        check(b"/proc/self/fd/99999999999999999999999/x", Err(ENOENT));
++    }
++
++    #[test]
++    fn parse_leaves_other_forms_alone() {
++        check(b"/proc/self/fd//x", Ok(None));
++        check(b"/proc/self/fd/abc/x", Ok(None));
++        check(b"/proc/self/fd/3x/y", Ok(None));
++        check(b"/proc/self/fd/-1/x", Ok(None));
++        check(b"/proc/self/fd/3", Ok(None));
++        check(b"/proc/self/fd/007", Ok(None));
++        check(b"/proc/self/fd/", Ok(None));
++        check(b"/proc/self/fd", Ok(None));
++        check(b"/proc/self/fdx/3/x", Ok(None));
++        check(b"/proc/1/fd/3/x", Ok(None));
++        check(b"/proc/thread-self/fd/3/x", Ok(None));
++        check(b"proc/self/fd/3/x", Ok(None));
++        check(b"", Ok(None));
++    }
++
++    /// Join into a NATIVE_PATH_MAX sized buffer that already holds `base`.
++    fn join(base: &[u8], rest: &[u8]) -> (Result<usize, i32>, [u8; 4096]) {
++        let mut output = [0xaau8; 4096];
++        output[..base.len()].copy_from_slice(base);
++        let result = join_proc_fd_child_path(&mut output, base.len(), rest);
++        (result, output)
++    }
++
++    #[test]
++    fn join_appends_rest_and_nul() {
++        let (result, output) = join(b"/tmp/d", b"/x");
++        assert_eq!(result, Ok(8));
++        assert_eq!(&output[..9], b"/tmp/d/x\0");
++    }
++
++    #[test]
++    fn join_root_base_contributes_nothing() {
++        let (result, output) = join(b"/", b"/x");
++        assert_eq!(result, Ok(2));
++        assert_eq!(&output[..3], b"/x\0");
++    }
++
++    #[test]
++    fn join_keeps_trailing_slash() {
++        let (result, output) = join(b"/tmp/d", b"/");
++        assert_eq!(result, Ok(7));
++        assert_eq!(&output[..8], b"/tmp/d/\0");
++    }
++
++    fn long_rest(length: usize) -> std::vec::Vec<u8> {
++        let mut rest = std::vec![b'a'; length];
++        rest[0] = b'/';
++        rest
++    }
++
++    #[test]
++    fn join_accepts_4095_bytes() {
++        let (result, output) = join(b"/tmp/d", &long_rest(4095 - 6));
++        assert_eq!(result, Ok(4095));
++        assert_eq!(output[4094], b'a');
++        assert_eq!(output[4095], 0);
++    }
++
++    #[test]
++    fn join_refuses_4096_bytes_and_longer() {
++        for length in [4096 - 6, 4097 - 6, 100_000] {
++            let (result, _) = join(b"/tmp/d", &long_rest(length));
++            assert_eq!(result, Err(ENAMETOOLONG), "rest {length}");
++        }
++    }
++
++    #[test]
++    fn join_fails_closed_on_malformed_base() {
++        assert_eq!(join(b"", b"/x").0, Err(ENOENT));
++        assert_eq!(join(b"pipe:[1]", b"/x").0, Err(ENOENT));
++        let mut output = [b'/'; 8];
++        let result = join_proc_fd_child_path(&mut output, 9, b"/x");
++        assert_eq!(result, Err(ENOENT));
++        let result = join_proc_fd_child_path(&mut [], 1, b"/x");
++        assert_eq!(result, Err(ENOENT));
++    }
+ }
+diff --git a/crates/ginux-init/src/main.rs b/crates/ginux-init/src/main.rs
+index 5af51bd..a229bd2 100644
 --- a/crates/ginux-init/src/main.rs
 +++ b/crates/ginux-init/src/main.rs
-@@ -8009,6 +8009,36 @@
+@@ -8009,6 +8009,64 @@ fn supervise_native(
              native_fail(instance, pid, b"native seccomp syscall identity mismatch");
          }
          task.syscall = syscall;
@@ -12,60 +284,85 @@
 +        if mode == 3 && task.path_call.phase == native_path::Phase::Call {
 +            if let Some(argument) = proc_fd_child_path_argument(syscall) {
 +                let mut rewritten = [0u8; NATIVE_PATH_MAX];
-+                if let Some(length) = translate_proc_self_fd_child(
++                match translate_proc_self_fd_child(
 +                    host_pid,
-+                    (if argument == 0 { registers.rdi } else { registers.rsi }) as usize,
++                    (if argument == 0 {
++                        registers.rdi
++                    } else {
++                        registers.rsi
++                    }) as usize,
 +                    &mut rewritten,
 +                ) {
-+                    if task
-+                        .path_call
-+                        .install_translated_c_string(
-+                            host_pid,
-+                            argument,
-+                            &rewritten[..=length],
-+                            &mut registers,
-+                        )
-+                        .is_err()
-+                        || ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
-+                    {
-+                        native_fail(instance, pid, b"native proc fd child path translation failed");
++                    Ok(Some(length)) => {
++                        if task
++                            .path_call
++                            .install_translated_c_string(
++                                host_pid,
++                                argument,
++                                &rewritten[..=length],
++                                &mut registers,
++                            )
++                            .is_err()
++                            || ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize)
++                                < 0
++                        {
++                            native_fail(
++                                instance,
++                                pid,
++                                b"native proc fd child path translation failed",
++                            );
++                        }
++                        write_all(b"translate surface=virtual-proc-fd-child result=pending\n");
 +                    }
-+                    write_all(b"translate surface=virtual-proc-fd-child result=pending\n");
++                    Err(errno) => {
++                        write_all(b"translate surface=virtual-proc-fd-child result=-");
++                        write_u64(errno as u64);
++                        write_all(b"\n");
++                        task.awaiting_exit = true;
++                        task.override_exit = true;
++                        task.override_result = -(errno as i64);
++                        registers.orig_rax = u64::MAX;
++                        tasks[task_index] = Some(task);
++                        if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                            || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++                        {
++                            native_fail(instance, pid, b"native proc fd child path denial failed");
++                        }
++                        continue;
++                    }
++                    Ok(None) => {}
 +                }
 +            }
 +        }
          if let Some(original) = restart_block.filter(|original| {
              mode == 3 && syscall == SYS_RESTART_SYSCALL && registers.rip == original.rip
          }) {
-@@ -11919,11 +11949,16 @@
+@@ -11919,11 +11977,11 @@ fn supervise_native(
                          registers.rdi = u64::MAX;
                      } else if selector > 0 {
                          let selected = selector as u32;
-+                        // Any thread may wait for a child of its thread group,
-+                        // and a child's parent is the forking group's tgid.
-+                        let caller_tgid = processes
-+                            .view(task.virtual_id)
-+                            .map_or(task.virtual_id.pid, |view| view.tgid);
++                        // Any thread may wait for a child of its thread group.
                          let target = tasks.iter().flatten().find(|candidate| {
                              candidate.virtual_id.pid == selected
                                  && processes
-                                     .view(candidate.virtual_id)
+-                                    .view(candidate.virtual_id)
 -                                    .is_ok_and(|view| view.parent == task.virtual_id.pid)
-+                                    .is_ok_and(|view| view.parent == caller_tgid)
++                                    .is_child_of_group(task.virtual_id, candidate.virtual_id)
                          });
                          let Some(target) = target else {
                              write_all(b"mediate surface=task-wait result=-");
-@@ -12247,7 +12282,8 @@
+@@ -12247,7 +12305,9 @@ fn native_arguments_allowed(syscall: u64, registers: &UserRegs, mode: usize) ->
      }
      if mode == 3 {
          match syscall {
 -            ginux_core::SYS_PIDFD_OPEN => registers.rdi > 0 && registers.rsi == 0,
-+            // PIDFD_NONBLOCK (O_NONBLOCK) is the flag Bun and libuv pass.
-+            ginux_core::SYS_PIDFD_OPEN => registers.rdi > 0 && registers.rsi & !0o4000 == 0,
++            ginux_core::SYS_PIDFD_OPEN => {
++                registers.rdi > 0 && ginux_core::pidfd_open_flags_allowed(registers.rsi)
++            }
              299 => registers.rdx <= 16,
              293 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
              ginux_core::SYS_CLOSE_RANGE => true,
-@@ -13595,6 +13631,69 @@
+@@ -13595,6 +13655,73 @@ fn translate_proc_self_path(
      None
  }
  
@@ -80,58 +377,201 @@
 +}
 +
 +/// "/proc/self/fd/N/rest" as the instance path of descriptor N joined with
-+/// "rest". None for any other path, or when N has no instance path.
-+fn translate_proc_self_fd_child(host_pid: usize, address: usize, output: &mut [u8]) -> Option<usize> {
++/// "rest". Ok(None) for any other path, or when open descriptor N has no
++/// instance path; Err(errno) when the call must fail as it would on Linux.
++fn translate_proc_self_fd_child(
++    host_pid: usize,
++    address: usize,
++    output: &mut [u8],
++) -> Result<Option<usize>, i32> {
 +    const PREFIX: &[u8] = b"/proc/self/fd/";
 +    if address == 0 {
-+        return None;
++        return Ok(None);
 +    }
++    // Aligned words never cross a page boundary, so reading up to the word
++    // that holds the NUL touches no page the string does not reach.
 +    let mut input = [0u8; NATIVE_PATH_MAX];
-+    if !read_tracee_bytes(host_pid, address, &mut input[..PREFIX.len() + 24]) {
-+        return None;
-+    }
-+    if input[..PREFIX.len()] != *PREFIX {
-+        return None;
-+    }
-+    let digits_end = PREFIX.len() + input[PREFIX.len()..].iter().position(|b| !b.is_ascii_digit())?;
-+    if digits_end == PREFIX.len() || input[digits_end] != b'/' {
-+        return None;
-+    }
-+    let mut fd = 0usize;
-+    for digit in &input[PREFIX.len()..digits_end] {
-+        fd = fd.checked_mul(10)?.checked_add((digit - b'0') as usize)?;
-+    }
-+    // Read the whole path now that it is known to match.
 +    let mut length = 0usize;
-+    while length < input.len() {
-+        let end = core::cmp::min(length + 64, input.len());
-+        if !read_tracee_bytes(host_pid, address + length, &mut input[length..end]) {
-+            return None;
++    let mut word_address = address & !7;
++    let mut skip = address & 7;
++    'read: loop {
++        let mut word = 0u64;
++        if ptrace(
++            PTRACE_PEEKDATA,
++            host_pid,
++            word_address,
++            &mut word as *mut _ as usize,
++        ) < 0
++        {
++            return Ok(None);
 +        }
-+        if let Some(zero) = input[length..end].iter().position(|b| *b == 0) {
-+            length += zero;
-+            break;
++        for &byte in &word.to_ne_bytes()[skip..] {
++            if byte == 0 {
++                break 'read;
++            }
++            if length >= input.len() || (length < PREFIX.len() && byte != PREFIX[length]) {
++                return Ok(None);
++            }
++            input[length] = byte;
++            length += 1;
 +        }
-+        length = end;
++        skip = 0;
++        let Some(next) = word_address.checked_add(8) else {
++            return Ok(None);
++        };
++        word_address = next;
 +    }
-+    if length >= input.len() {
-+        return None;
-+    }
-+    let rest = &input[digits_end..length];
-+    let base = native_fd_instance_target(host_pid, fd, output)?;
-+    if base == 0 || output[0] != b'/' {
-+        return None;
-+    }
-+    let base = if base == 1 { 0 } else { base };
-+    let total = base.checked_add(rest.len())?;
-+    if total + 1 > output.len() {
-+        return None;
-+    }
-+    output[base..total].copy_from_slice(rest);
-+    output[total] = 0;
-+    Some(total)
++    let Some((fd, rest)) = ginux_fs_policy::parse_proc_self_fd_child(&input[..length])? else {
++        return Ok(None);
++    };
++    let Some(base_len) = native_fd_instance_target(host_pid, fd as usize, output) else {
++        if native_fd_is_open(host_pid, fd) {
++            return Ok(None);
++        }
++        return Err(ginux_fs_policy::ENOENT);
++    };
++    ginux_fs_policy::join_proc_fd_child_path(output, base_len, rest).map(Some)
 +}
 +
  fn translate_proc_self_fd_target(
      host_pid: usize,
      address: usize,
+@@ -14308,6 +14435,33 @@ fn native_fd_instance_target(host_pid: usize, fd: usize, output: &mut [u8]) -> O
+     Some(suffix.len())
+ }
+ 
++/// False only when the host reports that the tracee has no descriptor `fd`.
++fn native_fd_is_open(host_pid: usize, fd: u32) -> bool {
++    let mut link = [0u8; 80];
++    let mut length = 0usize;
++    let built = u32::try_from(host_pid).ok().and_then(|pid| {
++        native_buffer_append(&mut link, &mut length, b"/proc/")?;
++        native_buffer_append_u32(&mut link, &mut length, pid)?;
++        native_buffer_append(&mut link, &mut length, b"/fd/")?;
++        native_buffer_append_u32(&mut link, &mut length, fd)
++    });
++    if built.is_none() {
++        return true;
++    }
++    link[length] = 0;
++    let mut target = [0u8; 8];
++    let result = unsafe {
++        syscall4(
++            ginux_core::SYS_READLINKAT as usize,
++            AT_FDCWD,
++            link.as_ptr() as usize,
++            target.as_mut_ptr() as usize,
++            target.len(),
++        )
++    };
++    result != -2
++}
++
+ fn write_uts_field(output: &mut [u8; 65 * 6], field: usize, value: &[u8]) {
+     let start = field * 65;
+     let count = core::cmp::min(value.len(), 64);
+diff --git a/crates/ginux-process/src/lib.rs b/crates/ginux-process/src/lib.rs
+index 23e6e15..dfb2939 100644
+--- a/crates/ginux-process/src/lib.rs
++++ b/crates/ginux-process/src/lib.rs
+@@ -522,6 +522,15 @@ impl<const TASKS: usize> ProcessTable<TASKS> {
+             }
+     }
+ 
++    /// Whether `candidate` is a child of the thread group `caller` belongs to.
++    /// Linux lets any thread of a group wait for the group's children; a
++    /// child's parent is the forking group's tgid.
++    pub fn is_child_of_group(&self, caller: TaskId, candidate: TaskId) -> bool {
++        let caller_tgid = self.view(caller).map_or(caller.pid, |view| view.tgid);
++        self.view(candidate)
++            .is_ok_and(|view| view.parent == caller_tgid)
++    }
++
+     /// Whether the caller has any unwaited-for child matching the target,
+     /// running or already reportable. The supervision loop maps "none" to
+     /// `ECHILD` even for blocking waits, matching the kernel.
+@@ -2521,4 +2530,84 @@ mod tests {
+         assert!(pipes.lookup(7, 5).is_none());
+         assert!(pipes.lookup(9, 5).is_some());
+     }
++
++    struct Family {
++        table: ProcessTable<8>,
++        init: TaskId,
++        leader: TaskId,
++        thread: TaskId,
++        child: TaskId,
++        other: TaskId,
++        other_child: TaskId,
++    }
++
++    fn family() -> Family {
++        let mut table = ProcessTable::<8>::new();
++        let init = table.create_init(Credentials::root()).unwrap();
++        let leader = table.fork(init).unwrap();
++        let thread = table.clone_thread(leader).unwrap();
++        let child = table.fork(thread).unwrap();
++        let other = table.fork(init).unwrap();
++        let other_child = table.fork(other).unwrap();
++        Family {
++            table,
++            init,
++            leader,
++            thread,
++            child,
++            other,
++            other_child,
++        }
++    }
++
++    #[test]
++    fn any_thread_of_the_group_owns_the_child() {
++        let f = family();
++        assert!(f.table.is_child_of_group(f.leader, f.child));
++        assert!(f.table.is_child_of_group(f.thread, f.child));
++    }
++
++    #[test]
++    fn child_forked_by_leader_is_owned_by_sibling_thread() {
++        let mut f = family();
++        let child = f.table.fork(f.leader).unwrap();
++        assert!(f.table.is_child_of_group(f.thread, child));
++    }
++
++    #[test]
++    fn other_groups_children_and_siblings_are_refused() {
++        let f = family();
++        for caller in [f.leader, f.thread] {
++            assert!(!f.table.is_child_of_group(caller, f.other_child));
++            assert!(!f.table.is_child_of_group(caller, f.other));
++            assert!(!f.table.is_child_of_group(caller, f.leader));
++        }
++    }
++
++    #[test]
++    fn init_owns_children_but_not_grandchildren() {
++        let f = family();
++        assert!(f.table.is_child_of_group(f.init, f.leader));
++        assert!(!f.table.is_child_of_group(f.init, f.child));
++    }
++
++    #[test]
++    fn reaped_candidate_is_refused() {
++        let mut f = family();
++        f.table.exit(f.other_child, 0).unwrap();
++        let target = WaitTarget::Specific(f.other_child.pid);
++        f.table.wait(f.other, target, 0).unwrap();
++        assert!(f.table.view(f.other_child).is_err());
++        assert!(!f.table.is_child_of_group(f.other, f.other_child));
++    }
++
++    #[test]
++    fn caller_without_a_view_falls_back_to_its_pid() {
++        let mut f = family();
++        f.table.exit(f.thread, 0).unwrap();
++        f.table.reap_thread(f.thread).unwrap();
++        assert!(f.table.view(f.thread).is_err());
++        // The reaped thread's pid is not the group id, so nothing matches it.
++        assert!(!f.table.is_child_of_group(f.thread, f.child));
++    }
+ }
