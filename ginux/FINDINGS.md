@@ -83,7 +83,7 @@ Look at Ginux again only if upstream ships all of the following, and only for a 
 - A prebuilt tree can be installed without a guest `chmod` and without writes under `/usr`.
 - The console is a real pty.
 
-That would still be a different product from this LXC.
+That would still be a different product from this LXC. Upstream `55de288` meets the first two. See [Upstream check](#upstream-check-2026-12-03).
 
 ## Cluster VM trial
 
@@ -95,7 +95,7 @@ The VM kernel is `6.12.116+deb13-amd64`. Inside the guest, `uname` is still `6.1
 
 Ginux has no network namespace. A bind inside the guest is a bind on the VM. `127.0.0.1` is the VM's localhost. `0.0.0.0` is the VM's LAN address.
 
-An empty inbound allow list allows every port. `default = "deny"` does not turn that into deny-all. The recipe sets `inbound = ["tcp:*", "udp:*"]` so a reader can see that a process may bind a port when it wants to. Both the empty list and the wildcards allowed a high-port bind. Those first probes used outbound TCP 443 and UDP 53. The workbench contract later opened outbound to `tcp:*` and `udp:*`. See [Dev parity](#dev-parity).
+On `49b4230`, an empty inbound allow list allows every port, and `default = "deny"` does not turn that into deny-all. Upstream has since changed this: an empty list denies everything. The explicit wildcards below work on both. The recipe sets `inbound = ["tcp:*", "udp:*"]` so a reader can see that a process may bind a port when it wants to. Both the empty list and the wildcards allowed a high-port bind. Those first probes used outbound TCP 443 and UDP 53. The workbench contract later opened outbound to `tcp:*` and `udp:*`. See [Dev parity](#dev-parity).
 
 Checked from the workstation, with the wildcard contract:
 
@@ -160,6 +160,8 @@ Keep `agentic.sh`. The LXC still has apt, `pct enter`, snapshots, and a Docker e
 
 ## Left off, 2026-11-14
 
+On 2026-12-03 Proxmox reported VM 117 stopped, on pmve1. The rest of this section is the state on 2026-11-14.
+
 VM 117 (`ginux-trial`, Debian 13, DHCP `192.168.1.146`) was left running. It is not in HA and `onboot` is off. The Ginux `claude` guest was left running inside it: contract locked, filesystem deny list empty, inbound and outbound `tcp:*` and `udp:*`. The recipe file still denies `/boot`. Do not copy [`contracts/claude-node.toml`](contracts/claude-node.toml) over the guest and expect that empty list to remain. A write under `/boot` was not repeated after the list was cleared.
 
 OpenSSH on port 2222 answered. `https://192.168.1.146:8443/healthz` returned 200 after `sh /root/code-server.sh`. The ledger on the workstation returned 200. Dropbear was not started.
@@ -173,3 +175,51 @@ The next pass should make that resume one action and keep the features page as t
 - Keep the boundary buttons. `Shut /boot` and `Open /boot` (and the same for `/etc`, `/usr`, and outbound) stay pending until an explicit Apply, and the page keeps saying that Apply drops SSH until the start returns.
 - Put the two commands a user needs on that page: the guest SSH command, and the IDE URL. The LXC gives a dev those endpoints without a second document.
 - Leave apt, snapshots, `pct enter`, and an in-guest Docker engine as LXC advantages. Do not chase `getxattr`, `fchmodat`, or the official docker client. Do not install Ginux on pmve1, pmve2, or pmve3. Do not copy the VM 117 runtime onto the workstation `rocky` or `claude` instances. Do not commit `/home/ianm/Development/ginux`. The code-server password and the hook shadow hash stay out of git, the page, and the API.
+
+## Upstream check, 2026-12-03
+
+Ginux `main` is now `55de288`, 469 commits after `49b4230`. The verdict does not change: keep `agentic.sh`. The local clone was fast-forwarded. The local edits are in its stash, and the four `49b4230-*.patch` files, applied in order, reproduce them byte for byte.
+
+None of the four patches applies to `55de288`. `trial-host.sh` and the build command in `PROXMOX.md` do not work there either. They remain correct for `49b4230`.
+
+What was run on `55de288`: the runtime built, `instance-validate` accepted `contracts/claude-node.toml`, and the `ginux-core`, `ginux-contract`, `ginux-instance`, and `ginux-process` unit tests passed. No guest was booted. Everything else in this section comes from reading the source.
+
+| Condition | `55de288` |
+|---|---|
+| `sysinfo` reports the configured memory | Met. `freeram` stays zero. Our patch set it too. |
+| Thread `pidfd_open` returning `ENOENT` is not fatal | Met |
+| Scoped JIT exception | Not met. Writable-and-executable `mmap` and `mprotect` are still refused. |
+| Install without guest `chmod` or `/usr` writes | No fix found. The operation inventory still lists `fchmodat` as `errno 38`. |
+| Real pty console | Not met |
+
+### The local changes
+
+| Change | Against `55de288` |
+|---|---|
+| `sysinfo`, `pidfd_open`, `getpgid`/`getsid` docs | Drop. Upstream has them. |
+| Pipe table of 256 | Drop. Upstream tracks pipes in a 512-descriptor bitmap. |
+| `fstatat`/`statx` owner rewrite | Drop. Upstream rewrites the whole stat family. |
+| Writable-and-executable `mmap`/`mprotect` | Still needed for V8 |
+| `sigaltstack` | Still needed |
+| `setitimer`, `getgroups`, `chroot`, `listxattr`, `llistxattr` | Still needed for OpenSSH |
+| Audit netlink refusal | Still needed |
+| Non-x86-64 syscall entry returns an error instead of killing the guest | Still needed |
+| Kernel `setsid`, `/dev/tty`, and process-group translation | Still needed for job control |
+| Console table of 4096 | Still needed. The same constant now sizes the console, pipe, close-on-exec, and cgroup bitmaps as well as scratch bitmaps. Check memory and stack use before raising it. |
+
+The task table is still 128, so the one-lane argon2 default stays.
+
+The stat change is likely to break sshd. Upstream reports every owner other than the guest's own host uid as 65534, including root. Our rewrite left uid 0 alone, and sshd requires `/usr/share/empty.sshd` to be owned by root. Chown that directory to host uid 65534 in the overlay first. The guest should then see it as its own. This was not tested.
+
+### The trial tooling
+
+- Build with the flags `make build` passes: `RUSTFLAGS='-C linker=rust-lld -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie -C relocation-model=static'`. The plain `cargo build` command fails with a duplicate `_start`.
+- `scripts/ginux-host-controller.sh` and `config/instance-rocky-systemd.toml` are gone. `ginux` is a compiled CLI (`crates/ginux-cli`), and the recipe is `config/examples/rocky10-systemd.toml`. The CLI builds for `x86_64-unknown-linux-musl`, and that Rust target is not installed on the workstation.
+- The helper takes `--protocol 1`. The supported install is a Rocky 10 RPM under `/usr/bin` and `/usr/libexec/ginux`.
+- `ledger.py` calls `/usr/local/bin/ginux`. Check that path and the output it parses.
+- The helper is still `#!/bin/sh` and still opens descriptor 10, so the bash rewrite for Debian stays.
+- Recheck a stored `digest` line before the first start.
+
+### If this is picked up again
+
+Port the "still needed" rows as one series against a pinned commit. `sigaltstack` and `getgroups` are small enough to offer upstream. Do not offer the `chroot` acknowledgement or the blanket `mmap`/`mprotect` allowance. Both weaken the boundary.
