@@ -1,0 +1,90 @@
+# Contract for the rootless A/B harness (run-ab.sh). Derived from
+# ../contracts/claude-node.toml: wide open so the probes test the runtime's own
+# limits, not the contract. init is bash running /probe.sh; no systemd.
+schema_version = 1
+
+[instance]
+id = "claude"
+root = "docker.io/rockylinux/rockylinux@sha256:7a18ce2c9c1e0d8735f3e72685f9666150af25036e7f7b5ee4eede3754496f8c"
+init = "/bin/bash"
+args = ["/probe.sh"]
+environment = ["PATH=/usr/bin:/usr/sbin","HOME=/root"]
+
+[identity]
+hostname = "ginux-claude"
+
+[resources]
+vcpus = 2
+memory_mib = 2048
+
+[execution]
+profile = "balanced"
+backend = "ptrace-native"
+
+[contract]
+version = 1
+catalog = 2
+default = "deny"
+allow = ["*"]
+deny = ["device.mmio.direct", "device.dma.direct", "network.packet.raw"]
+
+[contract.syscalls]
+control = "selective"
+default = "deny"
+allow = ["*"]
+deny = []
+
+[contract.filesystem]
+default = "deny"
+read = ["/"]
+write = ["/"]
+create = ["/"]
+# Recipe default. The live VM 117 contract is separate. On 2026-11-14 a
+# ledger Apply cleared this list. Do not copy this file over that guest
+# and assume the running deny list is still /boot.
+deny = []
+
+[contract.network]
+default = "deny"
+inbound = ["tcp:*", "udp:*"]
+outbound = ["tcp:*", "udp:*"]
+
+[contract.devices]
+default = "deny"
+read = ["/dev/console", "/dev/tty", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]
+write = ["/dev/console", "/dev/tty", "/dev/null", "/dev/zero"]
+create = []
+
+[contract.privileges]
+default = "deny"
+setuid = []
+setgid = []
+
+[contract.process]
+default = "deny"
+max_processes = 512
+max_threads = 1024
+signals = ["*"]
+ptrace = "deny"
+namespace_create = []
+namespace_join = []
+
+[contract.kernel]
+default = "deny"
+proc_read = ["/"]
+proc_write = []
+sys_read = ["/"]
+sys_write = []
+
+[storage]
+assignments = ["root-overlay"]
+
+[devices]
+assignments = ["console", "null", "zero", "random", "net0"]
+
+
+[audit]
+enabled = false
+
+[failure]
+policy = "stop"

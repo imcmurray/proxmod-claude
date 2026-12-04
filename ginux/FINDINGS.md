@@ -182,7 +182,7 @@ Ginux `main` is now `55de288`, 469 commits after `49b4230`. The verdict does not
 
 None of the four patches applies to `55de288`. `trial-host.sh` and the build command in `PROXMOX.md` do not work there either. They remain correct for `49b4230`.
 
-What was run on `55de288`: the runtime built, `instance-validate` accepted `contracts/claude-node.toml`, and the `ginux-core`, `ginux-contract`, `ginux-instance`, and `ginux-process` unit tests passed. No guest was booted. Everything else in this section comes from reading the source.
+What was run on `55de288`: the runtime built, `instance-validate` accepted `contracts/claude-node.toml`, and the `ginux-core`, `ginux-contract`, `ginux-instance`, and `ginux-process` unit tests passed. No guest was booted. Everything else in this section comes from reading the source. The guests booted later are covered in "Upstream A/B, 2026-12-03" below, which updates the console table and writable-and-executable rows.
 
 | Condition | `55de288` |
 |---|---|
@@ -223,3 +223,36 @@ The stat change is likely to break sshd. Upstream reports every owner other than
 ### If this is picked up again
 
 Port the "still needed" rows as one series against a pinned commit. `sigaltstack` and `getgroups` are small enough to offer upstream. Do not offer the `chroot` acknowledgement or the blanket `mmap`/`mprotect` allowance. Both weaken the boundary.
+
+## Upstream A/B, 2026-12-03
+
+Guests were booted on the workstation (kernel 7.2) in a user namespace with `ab/run-ab.sh`: Rocky rootfs, bash as init, no systemd, no sshd, no sudo. Node 26.13.1 and Claude 2.1.336 were copied from the host. Every test is `--version`-sized. Nothing logged in or opened a TUI. VM 117 was not touched. It was found stopped.
+
+Builds: `old-stock` is `49b4230`. `old-patched` is `49b4230` with the four patches. `new-stock` is `55de288`. On `55de288`, `fd` raises `NATIVE_PROC_FD_LIMIT` from 512 to 4096, `wx` allows `mmap` and `mprotect` in `native_arguments_allowed`, and `wx-fd` has both. `ab/build-variants.sh` makes them.
+
+| Probe | old-stock | old-patched | new-stock | new + change |
+|---|---|---|---|---|
+| Node with JIT | guest dies (`native child lifetime pin failed`) | 20/20 | guest dies (`unexpected native trace stop`) | `wx`: 20/20 |
+| `node --jitless` | | runs | runs | |
+| Node spawning 30 children, crypto threadpool | | runs | guest dies | `wx`: runs |
+| `claude --version` | | 23/25 | guest dies (`native console descriptor table full`) | `fd`: 25/25. `wx-fd`: 6/25 |
+| Docker client `--version` | | runs | segfaults, rc 139, guest survives | |
+| `int 0x80` | | error returned | guest dies | |
+| file `chmod`, `useradd`, `cp -a`, `free` | fail | fail | fail | fail |
+
+Claude failures, every one after the version had printed:
+
+- `old-patched`: 2 `native clone interrupted during private setup`
+- `wx-fd`: 9 `native register read failed`, 6 `native requires the x86-64 syscall ABI`, 3 `native child clone cleanup failed`, 1 `native clone interrupted during private setup`
+
+This looks like a race at exit between the supervisor and a multithreaded guest that JIT threads make more likely. The cause is not proven. A title search of upstream issues found no match. #316 and #184 are related and closed.
+
+Ownership was run, not inferred: on `55de288` a file owned by host uid 65534 shows as guest uid 0, and a root-owned file shows as 65534. Chowning `empty.sshd` to host 65534 should therefore satisfy sshd. sshd itself was not run.
+
+### What this changes
+
+- Claude needs only the console table raised. It does not need the writable-and-executable allowance, and is more stable without it. Our old build's successes were partly luck: it failed 2 of 25.
+- Node with JIT still needs the allowance. Use `--jitless` where that is acceptable. code-server is untested.
+- The order for a port against `55de288`: console table first, preferably as `EMFILE` to the guest instead of a guest-fatal error, then `sigaltstack` and the `int 0x80` error, then the OpenSSH set. Leave the allowance out unless Node with JIT is required.
+- The verdict stands: keep `agentic.sh`. chmod, useradd, the pty console, and a Docker engine are still missing.
+

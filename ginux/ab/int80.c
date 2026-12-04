@@ -1,0 +1,1 @@
+int main(){long r;__asm__ volatile("int $0x80":"=a"(r):"a"(20));return r<0?3:0;}
