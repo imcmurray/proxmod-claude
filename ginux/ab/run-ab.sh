@@ -18,6 +18,8 @@ export CLAUDE_BIN=${CLAUDE_BIN:-$(readlink -f "$(command -v claude)")}
 mkdir -p $GINUX_WORK
 [ -e $GINUX_WORK/docker.bin ] || cp -L "$(command -v docker)" $GINUX_WORK/docker.bin
 [ -e $GINUX_WORK/int80 ] || gcc -static -o $GINUX_WORK/int80 $here/int80.c
+mkdir -p $GINUX_WORK/extra
+[ $GINUX_WORK/extra/spawnwait -nt $here/spawnwait.c ] || gcc -static -O1 -pthread -o $GINUX_WORK/extra/spawnwait $here/spawnwait.c
 boot() {
   unshare -Urm --map-auto --propagation private --pid --fork --mount-proc --kill-child \
     bash $here/inner.sh $GINUX_WORK $bin $probe 2>&1

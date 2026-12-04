@@ -1,0 +1,137 @@
+--- a/crates/ginux-init/src/main.rs
++++ b/crates/ginux-init/src/main.rs
+@@ -8009,6 +8009,36 @@
+             native_fail(instance, pid, b"native seccomp syscall identity mismatch");
+         }
+         task.syscall = syscall;
++        // "/proc/self/fd/N/name" names an entry inside the directory open as
++        // N; Linux follows the fd link. Bun reaches into a held directory
++        // this way (Claude Code's per-cwd temp folder when run as root).
++        // Rewrite it to the descriptor's instance path before the virtual
++        // /proc tree claims it as a read-only kernel path.
++        if mode == 3 && task.path_call.phase == native_path::Phase::Call {
++            if let Some(argument) = proc_fd_child_path_argument(syscall) {
++                let mut rewritten = [0u8; NATIVE_PATH_MAX];
++                if let Some(length) = translate_proc_self_fd_child(
++                    host_pid,
++                    (if argument == 0 { registers.rdi } else { registers.rsi }) as usize,
++                    &mut rewritten,
++                ) {
++                    if task
++                        .path_call
++                        .install_translated_c_string(
++                            host_pid,
++                            argument,
++                            &rewritten[..=length],
++                            &mut registers,
++                        )
++                        .is_err()
++                        || ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                    {
++                        native_fail(instance, pid, b"native proc fd child path translation failed");
++                    }
++                    write_all(b"translate surface=virtual-proc-fd-child result=pending\n");
++                }
++            }
++        }
+         if let Some(original) = restart_block.filter(|original| {
+             mode == 3 && syscall == SYS_RESTART_SYSCALL && registers.rip == original.rip
+         }) {
+@@ -11919,11 +11949,16 @@
+                         registers.rdi = u64::MAX;
+                     } else if selector > 0 {
+                         let selected = selector as u32;
++                        // Any thread may wait for a child of its thread group,
++                        // and a child's parent is the forking group's tgid.
++                        let caller_tgid = processes
++                            .view(task.virtual_id)
++                            .map_or(task.virtual_id.pid, |view| view.tgid);
+                         let target = tasks.iter().flatten().find(|candidate| {
+                             candidate.virtual_id.pid == selected
+                                 && processes
+                                     .view(candidate.virtual_id)
+-                                    .is_ok_and(|view| view.parent == task.virtual_id.pid)
++                                    .is_ok_and(|view| view.parent == caller_tgid)
+                         });
+                         let Some(target) = target else {
+                             write_all(b"mediate surface=task-wait result=-");
+@@ -12247,7 +12282,8 @@
+     }
+     if mode == 3 {
+         match syscall {
+-            ginux_core::SYS_PIDFD_OPEN => registers.rdi > 0 && registers.rsi == 0,
++            // PIDFD_NONBLOCK (O_NONBLOCK) is the flag Bun and libuv pass.
++            ginux_core::SYS_PIDFD_OPEN => registers.rdi > 0 && registers.rsi & !0o4000 == 0,
+             299 => registers.rdx <= 16,
+             293 => registers.rdi != 0 && registers.rsi & !(0x8_0000 | 0x800) == 0,
+             ginux_core::SYS_CLOSE_RANGE => true,
+@@ -13595,6 +13631,69 @@
+     None
+ }
+ 
++/// The path argument of a single-path call that may name
++/// "/proc/self/fd/N/name", or None.
++fn proc_fd_child_path_argument(syscall: u64) -> Option<usize> {
++    match syscall {
++        2 | 4 | 6 | 21 | 83 | 84 | 87 | 90 | 133 => Some(0),
++        257 | 258 | 262 | 263 | 268 | 269 | 332 | 439 => Some(1),
++        _ => None,
++    }
++}
++
++/// "/proc/self/fd/N/rest" as the instance path of descriptor N joined with
++/// "rest". None for any other path, or when N has no instance path.
++fn translate_proc_self_fd_child(host_pid: usize, address: usize, output: &mut [u8]) -> Option<usize> {
++    const PREFIX: &[u8] = b"/proc/self/fd/";
++    if address == 0 {
++        return None;
++    }
++    let mut input = [0u8; NATIVE_PATH_MAX];
++    if !read_tracee_bytes(host_pid, address, &mut input[..PREFIX.len() + 24]) {
++        return None;
++    }
++    if input[..PREFIX.len()] != *PREFIX {
++        return None;
++    }
++    let digits_end = PREFIX.len() + input[PREFIX.len()..].iter().position(|b| !b.is_ascii_digit())?;
++    if digits_end == PREFIX.len() || input[digits_end] != b'/' {
++        return None;
++    }
++    let mut fd = 0usize;
++    for digit in &input[PREFIX.len()..digits_end] {
++        fd = fd.checked_mul(10)?.checked_add((digit - b'0') as usize)?;
++    }
++    // Read the whole path now that it is known to match.
++    let mut length = 0usize;
++    while length < input.len() {
++        let end = core::cmp::min(length + 64, input.len());
++        if !read_tracee_bytes(host_pid, address + length, &mut input[length..end]) {
++            return None;
++        }
++        if let Some(zero) = input[length..end].iter().position(|b| *b == 0) {
++            length += zero;
++            break;
++        }
++        length = end;
++    }
++    if length >= input.len() {
++        return None;
++    }
++    let rest = &input[digits_end..length];
++    let base = native_fd_instance_target(host_pid, fd, output)?;
++    if base == 0 || output[0] != b'/' {
++        return None;
++    }
++    let base = if base == 1 { 0 } else { base };
++    let total = base.checked_add(rest.len())?;
++    if total + 1 > output.len() {
++        return None;
++    }
++    output[base..total].copy_from_slice(rest);
++    output[total] = 0;
++    Some(total)
++}
++
+ fn translate_proc_self_fd_target(
+     host_pid: usize,
+     address: usize,

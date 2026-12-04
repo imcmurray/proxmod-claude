@@ -77,6 +77,7 @@ The login lands in the guest at `/tmp/htui/.claude`. `p-prompt` and
 | `p-bashtool` | `claude -p` that must use the Bash tool, with a debug log |
 | `p-console-fd` | `/proc/self/fd` and `/proc/self/cwd` links, and descriptor reuse |
 | `p-mkdir` | `mkdir` shapes, including Claude's `/tmp/claude-0` |
+| `p-spawnwait` | Bun's spawn, wait, pidfd, realpath and temp-root calls in C (`spawnwait.c`); compare with a host run |
 | `p-int80` | a 32-bit `int 0x80` syscall from `int80.c` |
 | `probe-all` | free, chmod, tar, ownership, useradd, `cp -a`, high fds, Node, Claude in one boot |
 

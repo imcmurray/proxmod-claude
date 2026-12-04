@@ -305,7 +305,7 @@ The guest got a host pty as its console. Claude 2.1.336 ran from the host copy. 
 | TUI renders at the pty size, keys work (theme picker, arrows, Enter) | yes | yes |
 | OAuth login (URL shown, code pasted, token exchanged) | yes | yes |
 | Authenticated request (`claude -p`, TUI prompt) | `ECONNRESET`: 693 to 1386 sends failed with `E2BIG` | works |
-| Bash tool | not reached | fails: `ECHILD` from `waitpid` on the shell snapshot, then `EPERM` on `mkdir /tmp/claude-0/-tmp` |
+| Bash tool | not reached | fails: `ECHILD` from `waitpid` on the shell snapshot, then `EPERM` on `mkdir /tmp/claude-0/-tmp` (fixed below) |
 
 `claude --version`, rerun 10 times per build on the fixed harness: `new-stock` 0/10, `new-fd` 10/10, `new-wx-fd` 2/10, `new-fd-send` 10/10. The installer with the `chmod` shim still works on `new-fd-send`.
 
@@ -318,10 +318,22 @@ Upstream copies every outgoing send into a 16 KiB snapshot before replaying it (
 - `timeout` puts the runtime in a background process group. When Claude set raw mode, SIGTTOU stopped the supervisor. With a pty, `inner.sh` now uses `timeout --foreground`.
 - `unshare --pid` without `--mount-proc` made every `/proc/self/fd/N` link read as `/dev/console`. That caused the `ESPIPE` on `settings.json` and the `/dev/console` working directory you saw. With `--mount-proc`, the links resolve and both errors are gone. `run-ab.sh` now mounts `/proc`.
 
+### Bash tool, fixed
+
+A host `strace -f` of one Bash tool call, then a C probe (`ab/spawnwait.c`, `p-spawnwait`) and a debug build of the supervisor, found three Ginux faults. `patches/55de288-bun-spawn-procfd.patch` (applies after the other two) fixes all three:
+
+1. `pidfd_open(pid, PIDFD_NONBLOCK)` returned `EPERM`. `native_arguments_allowed` admitted `pidfd_open` only with flags 0. Bun spawns every child with `vfork`, then always opens its pidfd with `PIDFD_NONBLOCK`. The patch also allows `O_NONBLOCK`.
+2. `wait4(pid)` from a thread other than the one that forked the child returned `ECHILD`. The native `wait4` path matched the child's parent against the caller's own thread id, not its thread group. Linux lets any thread in the group wait. Bun reaps children on a different thread from the one that forks, which caused the shell snapshot's `ECHILD`.
+3. `mkdir("/proc/self/fd/19/<uuid>")` returned `EPERM`. When it runs as root, Claude creates its per-session temp folder through a held directory fd, and Linux follows the fd link. Ginux treated the path as a write into its read-only virtual `/proc`. The patch rewrites `/proc/self/fd/N/<rest>` to the descriptor's instance path plus `<rest>` for single-path calls (`open`, `openat`, `mkdir`, `mkdirat`, `stat` family, `statx`, `unlink`, `unlinkat`, `rmdir`, `access`, `chmod`, `mknod`), during the path-snapshot replay. That runs before the virtual `/proc` check. On the host, as uid 1000, Claude uses plain paths, so a host trace does not show this. No Ginux denial was logged because the refusal comes from the virtual-kernel path.
+
+On `new-fix` (all three patches): the Bash tool runs (`bash-tool-ok`, `/tmp`), `claude -p` replies, `claude --version` works 10/10, and `p-spawnwait` matches the host line for line. Ginux's own test suite was not run against the patch. `translate_proc_self_fd_child` reads up to 38 bytes past a short path string, which could cross into an unmapped page. Tighten that before offering it upstream.
+
+`BUN_FEATURE_FLAG_FORCE_WAITER_THREAD=1` did not help: the `ECHILD` stayed. `p-bashtool` still sources `/opt/extra/bun-env` if present, for experiments like that.
+
 ### Still open
 
 - `/proc/self/cwd` returns `EINVAL`. Ginux's virtual `/proc` has no `cwd` entry.
-- The Bash tool: `waitpid` gets `ECHILD` for a Bun-spawned child, and Bun's `mkdir` gets `EPERM` with no Ginux denial logged. Python `mkdir` of the same paths works, and bash and Python `waitpid` work. Next step: on the host, run `strace -f` on one Bash tool call to see which syscalls Bun uses for spawn, wait, and mkdir, then compare with the argument rules in `native_arguments_allowed`.
+- `readlink("/proc/self/exe")` returns `EINVAL`. Claude did not need it in these runs.
+- The full TUI session with Bash tool use has not been driven end to end on `new-fix`.
 
-Without the Bash tool, the guest can chat but cannot work. The verdict stands.
-
+With the three patches, the guest can chat and run Bash tool commands. That closes the gap this section opened, but not the earlier revisit conditions (real pty, `useradd`, JIT without W+X, `dnf`, Docker). The verdict stands.
