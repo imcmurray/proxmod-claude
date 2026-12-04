@@ -1,0 +1,11 @@
+--- a/crates/ginux-init/src/main.rs
++++ b/crates/ginux-init/src/main.rs
+@@ -131,7 +131,7 @@
+ const MAP_SHARED_ANONYMOUS: usize = 1 | 0x20;
+ const INSTANCE_NULL_FD: usize = 240;
+ const INSTANCE_CONSOLE_FD: usize = 241;
+-const NATIVE_PROC_FD_LIMIT: usize = 512;
++const NATIVE_PROC_FD_LIMIT: usize = 4096;
+ const NATIVE_SOCKET_FD_LIMIT: usize = 64;
+ const NATIVE_SOCKET_OBJECT_LIMIT: usize = 128;
+ const NATIVE_VIRTUAL_KERNEL_FD_LIMIT: usize = 256;

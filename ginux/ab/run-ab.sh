@@ -19,7 +19,7 @@ mkdir -p $GINUX_WORK
 [ -e $GINUX_WORK/docker.bin ] || cp -L "$(command -v docker)" $GINUX_WORK/docker.bin
 [ -e $GINUX_WORK/int80 ] || gcc -static -o $GINUX_WORK/int80 $here/int80.c
 boot() {
-  unshare -Urm --map-auto --propagation private --pid --fork --kill-child \
+  unshare -Urm --map-auto --propagation private --pid --fork --mount-proc --kill-child \
     bash $here/inner.sh $GINUX_WORK $bin $probe 2>&1
 }
 one() { boot | grep -aE 'PROBE|EXIT|failed reason|Claude Code|^v[0-9]' | tr '\n' '|'; echo; }

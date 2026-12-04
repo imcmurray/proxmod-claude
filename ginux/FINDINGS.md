@@ -296,3 +296,32 @@ The revisit condition "install without guest `chmod` or `/usr` writes" is half m
 
 Keep the shim rather than patching `fchmodat`: the earlier decision not to chase `fchmodat` stands, and the shim makes it unnecessary. The `getReport` segfault and the `networkInterfaces` errno are worth one upstream issue each, after a search of the tracker, if the npm route is ever needed.
 
+## Login and TUI, 2026-12-04
+
+The guest got a host pty as its console. Claude 2.1.336 ran from the host copy. You logged in through your own terminal, and `ab/tui-drive.py` drove the later runs. Builds were `new-fd` and `new-fd-send`, which is `new-fd` plus `patches/55de288-send-clamp.patch`.
+
+| Step | `new-fd` | `new-fd-send` |
+|---|---|---|
+| TUI renders at the pty size, keys work (theme picker, arrows, Enter) | yes | yes |
+| OAuth login (URL shown, code pasted, token exchanged) | yes | yes |
+| Authenticated request (`claude -p`, TUI prompt) | `ECONNRESET`: 693 to 1386 sends failed with `E2BIG` | works |
+| Bash tool | not reached | fails: `ECHILD` from `waitpid` on the shell snapshot, then `EPERM` on `mkdir /tmp/claude-0/-tmp` |
+
+`claude --version`, rerun 10 times per build on the fixed harness: `new-stock` 0/10, `new-fd` 10/10, `new-wx-fd` 2/10, `new-fd-send` 10/10. The installer with the `chmod` shim still works on `new-fd-send`.
+
+### The send limit
+
+Upstream copies every outgoing send into a 16 KiB snapshot before replaying it (`native_network.rs`, `SNAPSHOT_SIZE`). A larger send gets `E2BIG`. A full TLS record is 16 KiB of payload plus about 29 bytes, so any large HTTPS request fails. The login exchange is small and fits. The patch turns an oversized send with no destination address into a short write, which TCP callers handle. It cannot tell a connected UDP socket from TCP, because Ginux does not record the socket type, so a connected datagram over 16 KiB would be truncated. Fix that before offering it upstream. Raising `SNAPSHOT_SIZE` instead costs stack: there are 128 buffers on the supervisor's stack.
+
+### Harness faults found and fixed
+
+- `timeout` puts the runtime in a background process group. When Claude set raw mode, SIGTTOU stopped the supervisor. With a pty, `inner.sh` now uses `timeout --foreground`.
+- `unshare --pid` without `--mount-proc` made every `/proc/self/fd/N` link read as `/dev/console`. That caused the `ESPIPE` on `settings.json` and the `/dev/console` working directory you saw. With `--mount-proc`, the links resolve and both errors are gone. `run-ab.sh` now mounts `/proc`.
+
+### Still open
+
+- `/proc/self/cwd` returns `EINVAL`. Ginux's virtual `/proc` has no `cwd` entry.
+- The Bash tool: `waitpid` gets `ECHILD` for a Bun-spawned child, and Bun's `mkdir` gets `EPERM` with no Ginux denial logged. Python `mkdir` of the same paths works, and bash and Python `waitpid` work. Next step: on the host, run `strace -f` on one Bash tool call to see which syscalls Bun uses for spawn, wait, and mkdir, then compare with the argument rules in `native_arguments_allowed`.
+
+Without the Bash tool, the guest can chat but cannot work. The verdict stands.
+

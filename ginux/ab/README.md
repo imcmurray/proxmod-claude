@@ -5,7 +5,9 @@ init, and records whether the guest survives. Results from 2026-12-03 are in
 `../FINDINGS.md` under "Upstream A/B, 2026-12-03".
 
 It runs on the workstation in a user namespace (`unshare -Urm --map-auto
---pid`): no sudo, no systemd, no sshd, no Proxmox. Do not run it on pmve1-3.
+--pid --mount-proc`): no sudo, no systemd, no sshd, no Proxmox. Do not run it
+on pmve1-3. Without `--mount-proc` the supervisor reads the outer `/proc`, and
+every `/proc/self/fd/N` link in the guest reads as `/dev/console`.
 
 ## Use
 
@@ -41,6 +43,22 @@ the network, which the guest shares with the host.
   that you have read. Touch `extra/chmod-shim` to put a Python `chmod` first on
   PATH.
 
+## Interactive runs
+
+`tui-drive.py RUNTIME STEPS` gives the guest a host pty as its console (120x40)
+and prints the screen, rendered with `pyte`, after each step. `TUI_PROBE` picks
+the probe (default `p-tui`); `TUI_RAW` saves the raw bytes. Steps are split on
+commas, so typed text cannot contain one.
+
+    ./tui-drive.py out/fd '30,4:\x1b[B,6:\r,15'      # theme picker, then login screen
+
+To log in yourself, attach your own terminal:
+
+    GINUX_STDIN=/dev/stdin GINUX_TIMEOUT=1800 ./run-ab.sh out/fd p-tui
+
+The login lands in the guest at `/tmp/htui/.claude`. `p-prompt` and
+`p-bashtool` reuse it. Delete the guest tree when you are done with it.
+
 ## Probes
 
 | Probe | Checks |
@@ -54,6 +72,11 @@ the network, which the guest shares with the host.
 | `p-chmod` | coreutils `chmod`, Python `chmod`/`fchmod`/`fchmodat`, `install -m`, copying an executable |
 | `p-npm` | Node from tarball, `libatomic`, `npm install -g @anthropic-ai/claude-code`, then `claude --version` |
 | `p-installer` | the official installer, then `~/.local/bin/claude --version` |
+| `p-tui` | interactive `claude` on the console (through `tui-drive.py` or your terminal) |
+| `p-prompt` | `claude -p` with the stored login |
+| `p-bashtool` | `claude -p` that must use the Bash tool, with a debug log |
+| `p-console-fd` | `/proc/self/fd` and `/proc/self/cwd` links, and descriptor reuse |
+| `p-mkdir` | `mkdir` shapes, including Claude's `/tmp/claude-0` |
 | `p-int80` | a 32-bit `int 0x80` syscall from `int80.c` |
 | `probe-all` | free, chmod, tar, ownership, useradd, `cp -a`, high fds, Node, Claude in one boot |
 

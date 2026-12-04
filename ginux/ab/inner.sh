@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs inside `unshare -Urm --map-auto --pid`. Do not run directly; see run-ab.sh.
 # usage: inner.sh WORK RUNTIME PROBE
-# env: GINUX_ROOTFS_TAR, NODE_BIN, CLAUDE_BIN, GINUX_TIMEOUT (seconds, default 60)
+# env: GINUX_ROOTFS_TAR, NODE_BIN, CLAUDE_BIN, GINUX_TIMEOUT (seconds, default 60),
+#      GINUX_STDIN (default /dev/null; tui-drive.py sets /dev/stdin, a host pty)
 # Files in WORK/extra/ are copied to /opt/extra in the guest. The host's
 # resolv.conf is copied in, since the guest shares the host network.
 set -u; W=$1; bin=$2; probe=$3; here=$(cd "$(dirname "$0")" && pwd); R=$W/rootfs
@@ -22,5 +23,6 @@ rm -rf $R/opt/extra; [ -d $W/extra ] && cp -r $W/extra $R/opt/extra && chown -R 
 cp -L /etc/resolv.conf $R/etc/resolv.conf
 chmod 755 $R/probe.sh $R/opt/docker $R/opt/int80; chown 65534:65534 $R/probe.sh; chmod 1777 $R/tmp
 for d in null zero random urandom; do mount --bind /dev/$d $R/dev/$d; done
-cd /; timeout -k 5 ${GINUX_TIMEOUT:-60} $bin native $here/probe.toml $R configured 2>$W/audit.$(basename $bin).$probe </dev/null
+fg=; [ "${GINUX_STDIN:-/dev/null}" != /dev/null ] && fg=--foreground  # stay in the pty foreground group
+cd /; timeout $fg -k 5 ${GINUX_TIMEOUT:-60} $bin native $here/probe.toml $R configured 2>$W/audit.$(basename $bin).$probe <${GINUX_STDIN:-/dev/null}
 echo "EXIT=$?"

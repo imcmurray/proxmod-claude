@@ -1,0 +1,30 @@
+--- a/crates/ginux-init/src/native_network.rs
++++ b/crates/ginux-init/src/native_network.rs
+@@ -328,15 +328,24 @@
+         buffer: &mut Buffer,
+         address_kind: AddressKind,
+     ) -> Result<(), i64> {
+-        let payload = buffer.copy_from_tracee(pid, regs.rsi, regs.rdx as usize, 8)?;
++        // A connected send larger than the snapshot becomes a short write,
++        // which stream callers already handle, instead of E2BIG.
++        let mut length = regs.rdx as usize;
++        if regs.r8 == 0 && regs.r9 == 0 {
++            let room = SNAPSHOT_SIZE.saturating_sub((buffer.used + 7) & !7);
++            if length > room {
++                length = room;
++            }
++        }
++        let payload = buffer.copy_from_tracee(pid, regs.rsi, length, 8)?;
+         let (name, destination) =
+             snapshot_destination(pid, regs.r8, regs.r9, buffer, address_kind)?;
+         self.message_count = 1;
+         self.destinations[0] = destination;
+         self.replay[0] = [
+             regs.rdi,
+-            offset_address(self.address, payload, regs.rdx as usize),
+-            regs.rdx,
++            offset_address(self.address, payload, length),
++            length as u64,
+             regs.r10,
+             offset_address(self.address, name, regs.r9 as usize),
+             regs.r9,
