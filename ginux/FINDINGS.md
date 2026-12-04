@@ -2,7 +2,7 @@
 
 **Keep `agentic.sh`.** A Ginux Rocky instance can boot, and Node can be forced to start inside it. That is not a Claude Code workbench, and it is not a stronger boundary than the LXC we already run.
 
-Tested 2026-11-12 through 2026-11-13 on `ian-hpprodesk600g3mt` (EndeavourOS, kernel 7.2.11-arch1-1, x86_64), against Ginux commit `49b4230` (`https://github.com/gmkurtzer/ginux`). The Ginux tree was a separate clone at `/home/ianm/Development/ginux`. The supervisor changes below are local to that clone. They are not upstream. The diff is [`patches/49b4230-systemd-node.patch`](patches/49b4230-systemd-node.patch).
+Tested 2026-11-12 through 2026-11-13 on `ian-hpprodesk600g3mt` (EndeavourOS, kernel 7.2.11-arch1-1, x86_64), against Ginux commit `49b4230` (`https://github.com/gmkurtzer/ginux`). The Ginux tree was a separate clone at `/home/ianm/Development/ginux`. The supervisor changes below are local to that clone. They are not upstream. The Node and systemd diff is [`patches/49b4230-systemd-node.patch`](patches/49b4230-systemd-node.patch). The later `sigaltstack` diff is [`patches/49b4230-sigaltstack.patch`](patches/49b4230-sigaltstack.patch).
 
 ## What the LXC already is
 
@@ -29,7 +29,7 @@ Two instances:
 | `rocky` | Upstream wide Rocky systemd image | Did not boot until virtual `sysinfo` reported the recipe RAM. After that patch, login worked and a guest `/tmp` write stayed inside the instance overlay. |
 | `claude` | [`contracts/claude-node.toml`](contracts/claude-node.toml) | Booted to multi-user. Host path probe returned `ENOENT`. Port 443 worked and port 80 was denied. Node ran only after two more supervisor patches and a loader workaround. |
 
-`claude` reached multi-user with three failed units that the tighter contract causes and then ignores: `systemd-sysusers` (`/etc/.pwd.lock`), `ldconfig` (`/etc/ld.so.cache~`), and `systemd-update-done`. Root login still works. Creating users later will not. `dnf` cannot open its rpmdb under `/usr`.
+`claude` reached multi-user with three failed units that the tighter contract causes and then ignores: `systemd-sysusers` (`/etc/.pwd.lock`), `ldconfig` (`/etc/ld.so.cache~`), and `systemd-update-done`. Root login still works. `dnf` cannot open its rpmdb under `/usr` on that contract. The workbench contract on the VM opened those paths. See [Dev parity](#dev-parity).
 
 ## The Node result
 
@@ -64,7 +64,7 @@ https 200
    - On kernel 7.2, `pidfd_open` of a non-leader thread returns `ENOENT`, not `EINVAL`. Ginux treated that as a fatal lifetime-pin failure. Curl's threaded DNS resolver killed `claude` (`native child lifetime pin failed`). The patch accepts `ENOENT` for `PTRACE_EVENT_CLONE` and leaves that thread on the existing lifetime lane.
    - V8's `OS::SetPermissions` maps a JIT region writable and executable in one call, and it aborts unless a failed `mprotect` sets `errno` to `ENOMEM`. The balanced argument check returns `EPERM` for that mapping, which killed Node (`unexpected native trace stop`). The patch allows syscall 9 (`mmap`) and syscall 10 (`mprotect`) for every systemd-mode guest, before that check. The balanced function itself is unchanged and still rejects `PROT_WRITE|PROT_EXEC`. `rocky` and `claude` both run in systemd mode, so the check no longer applies to them.
    - The supervisor tracks console descriptors in a fixed bitmap. At 512 entries, a dup of the console onto a higher fd kills the whole guest (`native console descriptor table full`) instead of returning an error to the process. Claude's loader did that on the trial VM. The patch raises the table to 4096. It is still fixed.
-2. **A normal install does not produce a runnable tree.** `chmod` during `tar` failed, `dnf` cannot write `/usr`, and the dynamic linker had to stand in for `exec`. Claude Code's installer, npm, git, and Python are the same class of problem, larger.
+2. **A normal install does not produce a runnable tree.** `chmod` during `tar` failed, the first contract stopped `dnf` from writing `/usr`, and the dynamic linker had to stand in for `exec`. The workbench contract on the VM opens `/etc` and `/usr` except `/boot`, and `dnf` installed OpenSSH there. `apt` is still absent. Claude Code's installer, npm, git, and Python remain the same class of problem when the deny list covers their paths.
 3. **The filesystem contract does not mean what the recipe table suggests.** On this build the `write` and `create` lists grant writes as a class. The enforced path rule is the deny list: `/boot`, `/etc`, and `/usr` after boot. `/root` is writable. Pre-boot hooks run with the write denies skipped, which is how the recipe still seeds `/etc`. Guest root's overlay writes show up on the host as uid 65534.
 4. **There is no workbench console.** The lab console was a root-owned FIFO, usable after `authorize-attach`. That is enough to type a command. It is not SSH, not a LAN address, and not a terminal Claude Code's TUI was shown to survive. Snapshots and Proxmox backups have no equivalent here.
 5. **The boundary is the supervisor.** Ginux's own security note says the native backend is not a VM or microVM. The host kernel still loads the ELF, handles page faults, and schedules the guest. The supervisor keeps ptrace and an open descriptor for the instance root; a defect in either one crosses the boundary. Allowing every `mmap` and `mprotect` so V8 can run spends the memory policy that was supposed to make this profile stricter than an ordinary container.
@@ -73,7 +73,7 @@ Network policy did what the recipe asked. Outbound TCP 443 and UDP 53 are allowe
 
 ## Recommendation
 
-Stay on the Proxmox LXC for Claude Code. Ginux, as of `49b4230` plus the local patch, can boot a cut-down Rocky, run Node, and get `claude install` to return 0 once inside a Debian VM. It does not install, update, or operate the toolchain `agentic.sh` exists to provide. A second install hung on denied `/usr` writes. The patch required for V8 removes the W^X argument check from every systemd guest, and the console fd table is still a fixed bitmap.
+Stay on the Proxmox LXC for Claude Code. Ginux, as of `49b4230` plus the local patches, can boot a cut-down Rocky, run Node, and get `claude install` to return 0 once inside a Debian VM. The workbench contract can install packages with `dnf`, serve code-server, and finish an OpenSSH pubkey login. It still does not provide apt, snapshots, or an in-guest Docker engine. A second install hung on denied `/usr` writes under the first contract. The patch required for V8 removes the W^X argument check from every systemd guest, and the console fd table is still a fixed bitmap.
 
 Look at Ginux again only if upstream ships all of the following, and only for a workload that is a single binary with an explicit network contract:
 
@@ -95,7 +95,7 @@ The VM kernel is `6.12.116+deb13-amd64`. Inside the guest, `uname` is still `6.1
 
 Ginux has no network namespace. A bind inside the guest is a bind on the VM. `127.0.0.1` is the VM's localhost. `0.0.0.0` is the VM's LAN address.
 
-An empty inbound allow list allows every port. `default = "deny"` does not turn that into deny-all. The recipe now sets `inbound = ["tcp:*", "udp:*"]` so a reader can see that a process may bind a port when it wants to. Both the empty list and the wildcards allowed a high-port bind. Outbound is still TCP 443 and UDP 53.
+An empty inbound allow list allows every port. `default = "deny"` does not turn that into deny-all. The recipe sets `inbound = ["tcp:*", "udp:*"]` so a reader can see that a process may bind a port when it wants to. Both the empty list and the wildcards allowed a high-port bind. Those first probes used outbound TCP 443 and UDP 53. The workbench contract later opened outbound to `tcp:*` and `udp:*`. See [Dev parity](#dev-parity).
 
 Checked from the workstation, with the wildcard contract:
 
@@ -104,9 +104,9 @@ Checked from the workstation, with the wildcard contract:
 | `0.0.0.0:8877` | `http://192.168.1.146:8877/` returned HTTP 200, a directory listing |
 | `127.0.0.1:8878` | The LAN address refused the connection. `ssh -L` to the VM's localhost returned HTTP 200 |
 
-Port 80 failed with `EACCES`. The guest process is host uid 65534 and has no `CAP_NET_BIND_SERVICE`, so ports below 1024 stay closed no matter what the contract says. Outbound `https://example.com/` returned 200. Outbound port 80 was denied. The audit also shows some TCP 443 denies for sockets the supervisor is not tracking as TCP. The request that was tracked still completed.
+Port 80 failed with `EACCES`. The guest process is host uid 65534 and has no `CAP_NET_BIND_SERVICE`, so ports below 1024 stay closed no matter what the contract says. With the first outbound list, `https://example.com/` returned 200 and plain HTTP was denied. The audit also shows some TCP 443 denies for sockets the supervisor is not tracking as TCP. The request that was tracked still completed. After the workbench contract, both HTTP and HTTPS returned 200.
 
-A user reaches a page in one of two ways. If the process listens on all interfaces, they open the VM's LAN address and that port. The VM nic was created with `firewall=0`. If the process listens on localhost, they SSH to the Debian VM and forward the port. They do not SSH into the Ginux guest. The guest has no SSH daemon and no address of its own.
+A user reaches a page in one of two ways. If the process listens on all interfaces, they open the VM's LAN address and that port. The VM nic was created with `firewall=0`. If the process listens on localhost, they SSH to the Debian VM and forward the port. The guest has no address of its own. SSH is under [Dev parity](#dev-parity). OpenSSH listens on port 2222. Dropbear on 2201 is the recovery listener.
 
 ### Node and Claude Code
 
@@ -120,4 +120,56 @@ That launch killed the guest until the console fd table was raised. With the 512
 
 A second `claude install`, started by the full bootstrap script, printed the success screen and then sat for more than five minutes on denied writes to `/usr/lib/sysimage/rpm`. Stopping that process let the script continue. It recorded `CLAUDE_INSTALL_FAILED` for that invocation, printed `2.1.323 (Claude Code)` again, wrote `/root/.claude/settings.json` and `/project/CLAUDE.md`, and printed `BOOTSTRAP_DONE`.
 
-This is still not the LXC. There is no apt inside the guest, no browser login was attempted, the console is a FIFO, and the boundary is the supervisor. Keep `agentic.sh`.
+### Browser IDE
+
+`agentic.sh` serves code-server at `https://<container-ip>:8443`. The same port works from this VM. code-server 4.145.2 was unpacked from the standalone tarball into `/opt` because the official installer writes `/usr`, and the first contract denied that write. The process is started by `sh /root/code-server.sh`. It is not a systemd service, and it does not survive an instance restart by itself.
+
+From the workstation, `https://192.168.1.146:8443/login` returned the code-server login page (HTTP 200 after the redirect). Password auth is on. The certificate is self-signed. The browser warning is the same one-time click-through as the LXC. The Anthropic Claude Code extension installed at v2.1.323. The IDE opens `/project`.
+
+Two supervisor facts showed up while starting it:
+
+- Eight pipe slots per task killed the guest (`native pipe descriptor table full`) as soon as Node opened its pipes. The patch raises that table to 256. It is still a fixed table.
+- `cert: true` runs `openssl`. The Rocky image has no `openssl` binary. The VM writes the cert and key into the overlay, owned by uid 65534.
+
+A curl inside the guest to port 8443 is an outbound connect to the VM's own address. Under the first outbound list that probe was denied. The workbench contract allows it. The listening socket is a bind, which the inbound wildcard allows. Check the page from the LAN. That is how a user opens it.
+
+Node logs `pthread_getschedparam failed: 1` and continues. That did not stop the HTTPS server.
+
+Signing in is a separate step. code-server hashes the password with argon2, and the bundled default asks for 4 threads. That filled the 128-slot virtual task table and killed the guest (`native virtual child failed`). A one-lane hash completed and printed a normal argon2id string. The launch script changes the default from 4 to 1 so login does not spawn those threads. With that default, posting the password returned HTTP 302 and a session cookie, and `/?folder=/project` returned the workbench page.
+
+This is still not the LXC. There is no apt inside the guest, no browser login to Anthropic was attempted, the console is a FIFO, code-server is not a service that comes back on boot, and the boundary is the supervisor. Keep `agentic.sh`.
+
+### Dev parity
+
+Same VM, later the same day. During the probes in this section the stored contract stayed locked, the filesystem deny list was only `/boot`, and outbound was `tcp:*` and `udp:*`. A later ledger Apply cleared that deny list. See [Left off](#left-off-2026-11-14). `ginux set` requires the instance stopped. Adding a syscall to the catalog changes the contract digest. A stale `digest` line has to be deleted before `ginux set` will accept the file. The digest line was left in place for the Apply below, because that Apply only changed keys the catalog already had.
+
+What was proven:
+
+- `dnf` installed `openssh-server` and `openssh-clients`. Writes under `/etc` and `/usr` succeed. A write under `/boot` is still denied. `systemd-sysusers`, `ldconfig`, and `systemd-update-done` finished. They had failed while `/etc` and `/usr` were denied.
+- `useradd` and `groupadd` still fail looking for `/etc/passwd.lock` and `/etc/group.lock`. A plain `touch` of those files works, and appending a passwd or group line works. Shadow-utils was left alone.
+- `apt-get` is not on this Rocky 10 image. `dnf repoquery apt` returned no package. There is no apt wrapper.
+- With the workbench outbound list, both `http://example.com` and `https://example.com` returned HTTP 200.
+- OpenSSH 9.9 is the guest SSH server. A pubkey login as `root` on port 2222 reaches a shell, and the same unit came back after `ginux start` without the console driver. The login shell is the shell field in `/etc/passwd`. `root` is `/bin/bash`. `zsh` 5.9 was installed with `dnf`, `chsh -s /bin/zsh` made the next login zsh, and `chsh -s /bin/bash` put it back. Both are in `/etc/shells`. Port 22 stays `EACCES`. The runtime diff is [`patches/49b4230-openssh.patch`](patches/49b4230-openssh.patch), applied after the sigaltstack patch. `chroot` returns 0 and does not change the process root. `getgroups` returns the virtual group list. Rocky's sshd fatals if the audit netlink send returns `EPERM` while the monitor's virtual uid is 0, so that socket is refused with `EPROTONOSUPPORT` ("no audit support"). No kernel audit record is written. A stat of a host-uid-65534 file is shown as the caller's virtual uid. `chmod` through `fchmodat` still returns "Function not implemented". Interactive SSH needs a real devpts mounted on the VM by [`scripts/guest-devpts.sh`](scripts/guest-devpts.sh). Without `/dev/ptmx` the client prints `PTY allocation request failed`. With that mount, an interactive bash has job control. The login no longer prints `cannot set terminal process group`, `$-` includes `m`, `jobs` lists a background sleep, and Ctrl-C interrupts a foreground sleep. [`patches/49b4230-jobcontrol.patch`](patches/49b4230-jobcontrol.patch) runs kernel `setsid`, leaves `/dev/tty` on that pty, and translates process-group ioctls. The guest still sees virtual pids. Apply it after the OpenSSH patch.
+- Dropbear 2026.94, built static with `DROPBEAR_REEXEC` off, listens on `0.0.0.0:2201` after `sh /root/start-dropbear.sh`. It is the recovery listener, not a boot service. `id` prints root. The kernel process stays uid 65534, because `setuid` is emulated. The source changes are [`patches/dropbear-2026.94-ginux.patch`](patches/dropbear-2026.94-ginux.patch): accept uid 65534 on the key path, and skip `initgroups` (static glibc NSS raised SIGFPE). The build script is [`scripts/build-guest-dropbear.sh`](scripts/build-guest-dropbear.sh).
+- code-server was started again with `sh /root/code-server.sh` after the last instance start. From the workstation, `https://192.168.1.146:8443/healthz` returned HTTP 200. DHCP can change that address.
+- `unshare -m` returns "Function not implemented". `chroot /usr/share/empty.sshd /bin/sh` returns 0 and still sees `/bin/sh`. `mount -t overlay` returns permission denied. Opening `namespace_create` does not change that. `unshare` is still refused before the contract is read. The chroot acknowledgement is not a jail.
+- Docker is Debian's `dockerd` on VM 117 only, bind-mounted onto the overlay at `/run/docker.sock`, mode 666. From inside the guest, the API pulled and ran hello-world, the wait status was 0, the logs contained "Hello from Docker!", and the container was removed. That API is open to every user on this VM, and the container runs outside the Ginux supervisor. Do not install Docker on the Proxmox hosts. Do not run `/opt/docker/docker`. The static client prints a version, then a syscall denial kills the whole guest (`native syscall denial failed`). Allowing `sigaltstack` (syscall 131) stopped the earlier SIGSEGV at address `0xf1`. It did not make the client safe. The runtime diff is [`patches/49b4230-sigaltstack.patch`](patches/49b4230-sigaltstack.patch). Apply it after the systemd-node patch.
+- The ledger is [`contracts/features.html`](contracts/features.html), served by [`contracts/ledger.py`](contracts/ledger.py) at `http://192.168.1.117:8765/contracts/features.html`. It reads the running contract on VM 117 and groups what this boot's audit log denied and approved. Allowed connects are not in that log. Ordinary syscalls are not in it either. The audit-socket refusals are expected: OpenSSH asks for a kernel audit socket and the supervisor answers "protocol not supported" so sshd continues. Apply stops the guest, writes the filesystem deny list and the outbound list, or unlocks for the exact Maintenance preset, then starts the guest and code-server. `ginux set` still requires the instance stopped, so Apply is one restart. An admin used that path to open `/boot`. The control is a button that names the next change (`Shut /boot` while the path is open, `Open /boot` while it is shut), not a checkbox labeled with the current state. A user sees the same boundaries and the decision log, and does not get the buttons.
+
+Keep `agentic.sh`. The LXC still has apt, `pct enter`, snapshots, and a Docker engine that `docker compose up` can use. This guest has dnf, an OpenSSH pubkey login, and a socket that leaves the supervisor.
+
+## Left off, 2026-11-14
+
+VM 117 (`ginux-trial`, Debian 13, DHCP `192.168.1.146`) was left running. It is not in HA and `onboot` is off. The Ginux `claude` guest was left running inside it: contract locked, filesystem deny list empty, inbound and outbound `tcp:*` and `udp:*`. The recipe file still denies `/boot`. Do not copy [`contracts/claude-node.toml`](contracts/claude-node.toml) over the guest and expect that empty list to remain. A write under `/boot` was not repeated after the list was cleared.
+
+OpenSSH on port 2222 answered. `https://192.168.1.146:8443/healthz` returned 200 after `sh /root/code-server.sh`. The ledger on the workstation returned 200. Dropbear was not started.
+
+Coming back is three steps, and that is the clunk. `ginux start claude` on the VM brings sshd back, because sshd is a guest unit. code-server is not a unit, so it stays down. The ledger is `python3 contracts/ledger.py` on the workstation (`192.168.1.117`), so it stays down too. The VM login is `ssh ianm@192.168.1.146` (port 22). `192.168.1.117` is the workstation. The guest login, after the start, is `ssh -p 2222 -i ~/.ssh/id_ed25519 root@192.168.1.146`.
+
+The next pass should make that resume one action and keep the features page as the place a person looks. It should not try to become `agentic.sh`.
+
+- Show guest, SSH, and code-server as up or down on the same page, for a user and for an admin.
+- Give the admin one "bring the guest back" action that starts a stopped guest and then code-server, without changing the contract. Apply already restarts code-server when the contract changes. A plain `ginux start` from the VM does not.
+- Keep the boundary buttons. `Shut /boot` and `Open /boot` (and the same for `/etc`, `/usr`, and outbound) stay pending until an explicit Apply, and the page keeps saying that Apply drops SSH until the start returns.
+- Put the two commands a user needs on that page: the guest SSH command, and the IDE URL. The LXC gives a dev those endpoints without a second document.
+- Leave apt, snapshots, `pct enter`, and an in-guest Docker engine as LXC advantages. Do not chase `getxattr`, `fchmodat`, or the official docker client. Do not install Ginux on pmve1, pmve2, or pmve3. Do not copy the VM 117 runtime onto the workstation `rocky` or `claude` instances. Do not commit `/home/ianm/Development/ginux`. The code-server password and the hook shadow hash stay out of git, the page, and the API.

@@ -1,0 +1,423 @@
+Subject: [local] give an interactive shell a real controlling terminal
+
+Apply after patches/49b4230-openssh.patch, on Ginux 49b4230.
+
+setsid still returns the virtual session id and also runs in the
+kernel, so the process can become a session leader. A successful
+TIOCSCTTY on a pty records that. Later open("/dev/tty") reaches that
+terminal instead of the virtual console. TIOCGPGRP and TIOCSPGRP
+translate between the virtual process group and the leader's host
+pid. setpgid updates the kernel group and rolls the virtual group
+back if the kernel call fails. Host pids are not returned to the guest.
+
+Proven on VM 117: an interactive bash no longer prints
+"cannot set terminal process group", $- included m, jobs listed a
+background sleep, and Ctrl-C interrupted a foreground sleep.
+
+--- a/crates/ginux-init/src/main.rs
++++ b/crates/ginux-init/src/main.rs
+@@ -3426,6 +3431,24 @@
+     job_stopped: bool,
+     tracing: bool,
+     limits: [[u64; 2]; 16],
++    // Set when TIOCSCTTY succeeded on a real pty. open("/dev/tty") must
++    // reach that device; the virtual console is not a kernel terminal, and
++    // bash turns job control off when tcgetpgrp returns ENOTTY.
++    kernel_ctty: bool,
++    pending_kernel_setsid: bool,
++    // 1 = TIOCGPGRP, translate the kernel pgrp back to a virtual pgrp.
++    // 2 = TIOCSPGRP, restore the virtual pgrp the guest passed in.
++    pending_pty_job: i8,
++    pending_pty_pgrp_addr: usize,
++    pending_pty_pgrp: u32,
++    pending_setpgid: bool,
++    setpgid_target: u32,
++    setpgid_old_group: u32,
++    setpgid_target_host: usize,
++    saved_rdi: u64,
++    saved_rsi: u64,
++    restore_rdi: bool,
++    restore_rsi: bool,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -5270,6 +5293,20 @@
+             (encoded >> 32 == u64::from(host_pid)).then_some(encoded as u32)
+         })
+     }
++
++    /// Host pid of the live task whose virtual pid is `virtual_pid`.
++    /// The kernel process group of a session leader is that host pid.
++    /// Guest-visible process groups stay virtual, so job-control ioctls
++    /// translate through this and never return the host pid.
++    fn host_pid_for_virtual(&self, virtual_pid: u32) -> Option<usize> {
++        if virtual_pid == 0 {
++            return None;
++        }
++        self.entries.iter().find_map(|entry| {
++            let encoded = entry.load(Ordering::Acquire);
++            (encoded != 0 && encoded as u32 == virtual_pid).then_some((encoded >> 32) as usize)
++        })
++    }
+ }
+ 
+ fn native_shared_pid_map() -> Option<&'static BrokerPidMap> {
+@@ -5687,6 +5724,19 @@
+         job_stopped: false,
+         tracing: true,
+         limits: native_default_limits(),
++        kernel_ctty: false,
++        pending_kernel_setsid: false,
++        pending_pty_job: 0,
++        pending_pty_pgrp_addr: 0,
++        pending_pty_pgrp: 0,
++        pending_setpgid: false,
++        setpgid_target: 0,
++        setpgid_old_group: 0,
++        setpgid_target_host: 0,
++        saved_rdi: 0,
++        saved_rsi: 0,
++        restore_rdi: false,
++        restore_rsi: false,
+     });
+     loop {
+         status = 0;
+@@ -5912,6 +5969,19 @@
+                 job_stopped: false,
+                 tracing: true,
+                 limits: task.limits,
++                kernel_ctty: task.kernel_ctty,
++                pending_kernel_setsid: false,
++                pending_pty_job: 0,
++                pending_pty_pgrp_addr: 0,
++                pending_pty_pgrp: 0,
++                pending_setpgid: false,
++                setpgid_target: 0,
++                setpgid_old_group: 0,
++                setpgid_target_host: 0,
++                saved_rdi: 0,
++                saved_rsi: 0,
++                restore_rdi: false,
++                restore_rsi: false,
+             });
+             peak_managed_tasks = core::cmp::max(peak_managed_tasks, processes.active());
+             if let Some(pending_slot) = pending_child_slot {
+@@ -6460,6 +6530,87 @@
+                     task.override_result = registers.rax as i64;
+                 }
+             }
++            if task.pending_kernel_setsid {
++                // The guest sees the virtual sid. A successful kernel setsid
++                // drops the controlling terminal; a failure leaves it in place.
++                // Do not log the host pid that the kernel returned.
++                if registers.rax as i64 >= 0 {
++                    task.kernel_ctty = false;
++                    line(b"emulate surface=kernel-setsid result=ok");
++                } else {
++                    write_all(b"emulate surface=kernel-setsid result=");
++                    write_i64(registers.rax as i64);
++                    write_all(b"\n");
++                }
++                task.pending_kernel_setsid = false;
++            }
++            if task.pending_setpgid {
++                let kernel_result = registers.rax as i64;
++                if kernel_result < 0 {
++                    if let Some(view) = processes.lookup(task.setpgid_target) {
++                        let _ = processes.set_process_group(view.id, task.setpgid_old_group);
++                    }
++                    if task.setpgid_target_host != 0 {
++                        let _ = pid_map.update_process_group(
++                            task.setpgid_target_host,
++                            task.setpgid_old_group,
++                        );
++                    }
++                    task.override_result = kernel_result;
++                    write_all(b"emulate surface=kernel-setpgid result=");
++                    write_i64(kernel_result);
++                    write_all(b"\n");
++                } else {
++                    line(b"emulate surface=kernel-setpgid result=0");
++                }
++                task.pending_setpgid = false;
++            }
++            if task.pending_pty_job != 0 {
++                let address = task.pending_pty_pgrp_addr;
++                if task.pending_pty_job == 1 && registers.rax as i64 == 0 {
++                    if let Some(host_pgrp) = read_tracee_u32(host_pid, address) {
++                        if let Some(virtual_pgrp) = pid_map.virtual_pid(host_pgrp) {
++                            if !write_tracee_bytes(
++                                host_pid,
++                                address,
++                                &virtual_pgrp.to_ne_bytes(),
++                            ) {
++                                native_fail(
++                                    instance,
++                                    pid,
++                                    b"native pty process group translation failed",
++                                );
++                            }
++                        } else {
++                            // The kernel wrote a host pid. Do not leave it
++                            // where the guest can read it.
++                            let _ = write_tracee_bytes(host_pid, address, &0u32.to_ne_bytes());
++                            task.override_exit = true;
++                            task.override_result = -EPERM;
++                        }
++                    }
++                } else if task.pending_pty_job == 2
++                    && !write_tracee_bytes(host_pid, address, &task.pending_pty_pgrp.to_ne_bytes())
++                {
++                    native_fail(instance, pid, b"native pty process group restore failed");
++                }
++                task.pending_pty_job = 0;
++            }
++            if !task.override_exit
++                && task.syscall == 16
++                && registers.rsi == TIOCSCTTY
++                && registers.rax as i64 == 0
++                && !native_fd_contains(&task.console_fds, registers.rdi as usize)
++            {
++                task.kernel_ctty = true;
++                line(b"emulate surface=kernel-ctty result=0");
++            }
++            if task.restore_rdi {
++                registers.rdi = task.saved_rdi;
++            }
++            if task.restore_rsi {
++                registers.rsi = task.saved_rsi;
++            }
+             if task.translated_rdi != 0 {
+                 registers.rdi = task.translated_rdi;
+             }
+@@ -6710,6 +6861,11 @@
+             task.awaiting_exit = false;
+             task.override_exit = false;
+             task.translated_rdi = 0;
++            task.restore_rdi = false;
++            task.restore_rsi = false;
++            task.pending_kernel_setsid = false;
++            task.pending_pty_job = 0;
++            task.pending_setpgid = false;
+             task.wait_status = 0;
+             task.waitid_info = 0;
+             task.pipe2_address = 0;
+@@ -8451,14 +8611,23 @@
+                 write_all(b"emulate surface=virtual-session result=");
+                 write_i64(result);
+                 write_all(b"\n");
+-                registers.orig_rax = u64::MAX;
+                 task.awaiting_exit = true;
+                 task.override_exit = true;
+                 task.override_result = result;
+-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+-                {
+-                    native_fail(instance, pid, b"native virtual setsid failed");
++                if result >= 0 {
++                    // OpenSSH TIOCSCTTY fails unless this process is a kernel
++                    // session leader. The guest still sees the virtual sid.
++                    task.pending_kernel_setsid = true;
++                    if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
++                        native_fail(instance, pid, b"native kernel setsid failed");
++                    }
++                } else {
++                    registers.orig_rax = u64::MAX;
++                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++                    {
++                        native_fail(instance, pid, b"native virtual setsid failed");
++                    }
+                 }
+             }
+             Action::Emulate if mode == 3 && syscall == 124 => {
+@@ -8514,14 +8683,27 @@
+                 }
+             }
+             Action::Emulate if mode == 3 && syscall == 109 => {
+-                let changed_task = u32::try_from(registers.rdi)
++                let target_arg = u32::try_from(registers.rdi).ok();
++                let group_arg = u32::try_from(registers.rsi).ok();
++                let caller_pid = processes
++                    .view(task.virtual_id)
+                     .ok()
+-                    .zip(u32::try_from(registers.rsi).ok())
+-                    .and_then(|(target, group)| {
+-                        processes
+-                            .set_process_group_for(task.virtual_id, target, group)
+-                            .ok()
+-                    });
++                    .map(|view| view.id.pid);
++                let virtual_target = target_arg.and_then(|target| {
++                    if target == 0 {
++                        caller_pid
++                    } else {
++                        Some(target)
++                    }
++                });
++                let old_group = virtual_target
++                    .and_then(|target| processes.lookup(target))
++                    .map(|view| view.process_group);
++                let changed_task = target_arg.zip(group_arg).and_then(|(target, group)| {
++                    processes
++                        .set_process_group_for(task.virtual_id, target, group)
++                        .ok()
++                });
+                 let result = if let Some(changed_task) = changed_task {
+                     let task_view = processes.view(changed_task).unwrap_or_else(|_| {
+                         native_fail(instance, pid, b"native process group view failed")
+@@ -8539,6 +8721,32 @@
+                     {
+                         native_fail(instance, pid, b"native process group PID map update failed");
+                     }
++                    // The pty line discipline signals the kernel foreground
++                    // group. That group id is the leader's host pid. The
++                    // guest keeps using the virtual group.
++                    let leader_host = pid_map.host_pid_for_virtual(task_view.process_group);
++                    let leader_pid = leader_host.and_then(|host| u32::try_from(host).ok());
++                    let kernel_target = if registers.rdi == 0 {
++                        Some(0u64)
++                    } else {
++                        u32::try_from(changed_supervisor.host_pid)
++                            .ok()
++                            .map(u64::from)
++                    };
++                    if let (Some(leader_pid), Some(kernel_target), Some(old_group)) =
++                        (leader_pid, kernel_target, old_group)
++                    {
++                        task.pending_setpgid = true;
++                        task.setpgid_target = changed_task.pid;
++                        task.setpgid_old_group = old_group;
++                        task.setpgid_target_host = changed_supervisor.host_pid;
++                        task.restore_rdi = true;
++                        task.saved_rdi = registers.rdi;
++                        task.restore_rsi = true;
++                        task.saved_rsi = registers.rsi;
++                        registers.rdi = kernel_target;
++                        registers.rsi = u64::from(leader_pid);
++                    }
+                     0
+                 } else {
+                     -EPERM
+@@ -8546,10 +8754,12 @@
+                 write_all(b"emulate surface=virtual-process-group result=");
+                 write_i64(result);
+                 write_all(b"\n");
+-                registers.orig_rax = u64::MAX;
+                 task.awaiting_exit = true;
+                 task.override_exit = true;
+                 task.override_result = result;
++                if !task.pending_setpgid {
++                    registers.orig_rax = u64::MAX;
++                }
+                 if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+                     || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+                 {
+@@ -9186,6 +9396,60 @@
+                     native_fail(instance, pid, b"native virtual console job control failed");
+                 }
+             }
++            Action::Mediate
++                if mode == 3
++                    && syscall == 16
++                    && !native_fd_contains(&task.console_fds, registers.rdi as usize)
++                    && matches!(registers.rsi, TIOCGPGRP | TIOCSPGRP) =>
++            {
++                // Bash compares getpgid (virtual) with tcgetpgrp (kernel).
++                // The kernel group is the leader's host pid. Translate both
++                // directions and do not leave that host pid in guest memory.
++                let address = registers.rdx as usize;
++                let mut deny = -EPERM;
++                if registers.rsi == TIOCGPGRP {
++                    task.pending_pty_job = 1;
++                    task.pending_pty_pgrp_addr = address;
++                    deny = 0;
++                } else if let Some(group) = read_tracee_u32(host_pid, address) {
++                    let in_session = processes
++                        .process_group_in_session(task.virtual_id, group)
++                        .unwrap_or(false);
++                    if let Some(leader_pid) = in_session
++                        .then_some(group)
++                        .and_then(|group| pid_map.host_pid_for_virtual(group))
++                        .and_then(|host| u32::try_from(host).ok())
++                    {
++                        if write_tracee_bytes(host_pid, address, &leader_pid.to_ne_bytes()) {
++                            task.pending_pty_job = 2;
++                            task.pending_pty_pgrp_addr = address;
++                            task.pending_pty_pgrp = group;
++                            deny = 0;
++                        } else {
++                            deny = -EFAULT;
++                        }
++                    }
++                } else {
++                    deny = -EFAULT;
++                }
++                write_all(b"emulate surface=kernel-tty-pgrp result=");
++                write_i64(if deny == 0 { 0 } else { deny });
++                write_all(b"\n");
++                task.awaiting_exit = true;
++                if deny != 0 {
++                    registers.orig_rax = u64::MAX;
++                    task.override_exit = true;
++                    task.override_result = deny;
++                    task.pending_pty_job = 0;
++                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++                    {
++                        native_fail(instance, pid, b"native pty process group denial failed");
++                    }
++                } else if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
++                    native_fail(instance, pid, b"native pty process group ioctl failed");
++                }
++            }
+             Action::Mediate if mode == 3 && syscall == 32 => {
+                 line(b"mediate surface=managed-descriptor-dup result=pending");
+                 task.pending_console_duplicate =
+@@ -9488,21 +9752,32 @@
+                 } else {
+                     registers.rsi as usize
+                 };
+-                let null_device = tracee_string_equals(host_pid, path_address, b"/dev/null");
+-                let source = if null_device {
+-                    INSTANCE_NULL_FD
++                let tty_device = tracee_string_equals(host_pid, path_address, b"/dev/tty");
++                if tty_device && task.kernel_ctty {
++                    // This process took a real pty with TIOCSCTTY. /dev/tty
++                    // has to be that terminal or bash reports ENOTTY.
++                    line(b"mediate surface=kernel-tty result=pending");
++                    task.awaiting_exit = true;
++                    if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
++                        native_fail(instance, pid, b"native controlling tty open failed");
++                    }
+                 } else {
+-                    INSTANCE_CONSOLE_FD
+-                };
+-                task.pending_console_open = !null_device;
+-                line(b"mediate surface=virtual-device result=pending");
+-                registers.orig_rax = SYS_DUP_HOST as u64;
+-                registers.rdi = source as u64;
+-                task.awaiting_exit = true;
+-                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
+-                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
+-                {
+-                    native_fail(instance, pid, b"native virtual device open failed");
++                    let null_device = tracee_string_equals(host_pid, path_address, b"/dev/null");
++                    let source = if null_device {
++                        INSTANCE_NULL_FD
++                    } else {
++                        INSTANCE_CONSOLE_FD
++                    };
++                    task.pending_console_open = !null_device;
++                    line(b"mediate surface=virtual-device result=pending");
++                    registers.orig_rax = SYS_DUP_HOST as u64;
++                    registers.rdi = source as u64;
++                    task.awaiting_exit = true;
++                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                        || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++                    {
++                        native_fail(instance, pid, b"native virtual device open failed");
++                    }
+                 }
+             }
+             Action::Mediate if mode == 3 && syscall == 293 => {

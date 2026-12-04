@@ -7,6 +7,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 kit=$(CDPATH= cd -- "$here/.." && pwd -P)
 recipe=$kit/contracts/claude-node.toml
 bootstrap=$kit/guest/bootstrap-closer.sh
+code_server=$kit/guest/code-server.sh
 runtime_path=${GINUX_RUNTIME:-}
 ginux_src=${GINUX_SRC:-}
 
@@ -92,7 +93,30 @@ import_instance() {
     fi
     ginux import claude /etc/ginux/examples/claude-node.toml
     install -m 644 "$bootstrap" /var/lib/ginux/instances/claude/root/root/bootstrap-closer.sh
+    install -m 644 "$code_server" /var/lib/ginux/instances/claude/root/root/code-server.sh
+    install -m 755 "$kit/guest/start-dropbear.sh" /var/lib/ginux/instances/claude/root/root/start-dropbear.sh
+    # code-server's cert: true shells out to openssl. The Rocky image does
+    # not ship that binary, so import mints the cert in the overlay.
+    cert_dir=/var/lib/ginux/instances/claude/root/root/.config/code-server
+    install -d -m 700 "$cert_dir"
+    if [ ! -s "$cert_dir/code-server.crt" ] || [ ! -s "$cert_dir/code-server.key" ]; then
+        command -v openssl >/dev/null 2>&1 || {
+            printf '%s\n' 'openssl is required on the VM to mint the code-server certificate' >&2
+            exit 1
+        }
+        openssl req -x509 -newkey rsa:2048 \
+            -keyout "$cert_dir/code-server.key" \
+            -out "$cert_dir/code-server.crt" \
+            -days 3650 -nodes \
+            -subj /CN=ginux-claude \
+            -addext 'subjectAltName=DNS:ginux-claude,DNS:localhost'
+    fi
+    chown -R 65534:65534 "$cert_dir"
+    chmod 700 "$cert_dir"
+    chmod 600 "$cert_dir/code-server.key" "$cert_dir/code-server.crt"
     printf '%s\n' 'bootstrap copied to /root/bootstrap-closer.sh inside the guest'
+    printf '%s\n' 'code-server script copied to /root/code-server.sh inside the guest'
+    printf '%s\n' 'Dropbear launcher copied to /root/start-dropbear.sh. The binary is built on the VM with scripts/build-guest-dropbear.sh'
     printf '%s\n' 'next, on this VM: ginux start claude && ginux attach claude'
     printf '%s\n' 'then, at the guest prompt (root / ginux): sh /root/bootstrap-closer.sh'
 }

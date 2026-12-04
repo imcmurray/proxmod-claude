@@ -1,0 +1,166 @@
+Subject: [local] mediate sigaltstack and record the catalog row
+
+Apply after patches/49b4230-systemd-node.patch, on Ginux 49b4230.
+
+sigaltstack (131) is mediated so Go does not SIGSEGV at address 0xf1
+when the call returns ENOSYS. The non-x86-64 skip (seccomp event
+0xffff, int 0x80 / sysenter) returns ENOSYS instead of killing the
+instance for that entry. That skip does not keep the guest up.
+docker version still dies in Action::Deny with
+"native syscall denial failed". Do not run /opt/docker/docker inside
+the guest.
+
+The coverage doc is regenerated. It also adds getpgid and getsid,
+which were already in the catalog and missing from the table.
+
+diff --git a/crates/ginux-core/src/lib.rs b/crates/ginux-core/src/lib.rs
+--- a/crates/ginux-core/src/lib.rs
++++ b/crates/ginux-core/src/lib.rs
+@@ -293,8 +293,11 @@
+             BalancedSurface::ImageRead
+         }
+         9 | 10 | 11 | 12 | 28 => BalancedSurface::Memory,
+-        13 | 14 | 15 | 24 | SYS_FORK | SYS_WAIT4 | 98 | 99 | 100 | 158 | 202 | 218 | 273 | 302
+-        | 334 => BalancedSurface::Task,
++        // sigaltstack (131) only names the calling thread's alternate signal
++        // stack. Go's runtime writes to address 0xf1 and dies if this returns
++        // ENOSYS, which is how the static Docker client crashed before main.
++        13 | 14 | 15 | 24 | SYS_FORK | SYS_WAIT4 | 98 | 99 | 100 | 131 | 158 | 202 | 218 | 273
++        | 302 | 334 => BalancedSurface::Task,
+         1 | 20 => BalancedSurface::Console,
+         318 => BalancedSurface::Random,
+         SYS_GETPID | SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID | SYS_GETPPID
+@@ -453,6 +456,10 @@
+         // handler run but never return.
+         assert_eq!(balanced_surface(15), BalancedSurface::Task);
+         assert_eq!(decide_balanced(15).action, Action::Mediate);
++        assert_eq!(balanced_surface(131), BalancedSurface::Task);
++        assert_eq!(decide_balanced(131).action, Action::Mediate);
++        assert_eq!(decide_systemd(131, true).action, Action::Mediate);
++        assert!(balanced_arguments_allowed(131, 0x1000, 0, 0));
+         assert_eq!(decide_balanced(0).action, Action::Mediate);
+         assert_eq!(decide_balanced(SYS_GETPID).action, Action::Emulate);
+         assert_eq!(balanced_identity_result(SYS_GETUID), Some(0));
+diff --git a/crates/ginux-contract/src/lib.rs b/crates/ginux-contract/src/lib.rs
+--- a/crates/ginux-contract/src/lib.rs
++++ b/crates/ginux-contract/src/lib.rs
+@@ -931,6 +931,14 @@
+         "test-systemd"
+     ),
+     syscall!(
++        "sigaltstack",
++        131,
++        Partial,
++        Action::Mediate,
++        "calling thread signal stack",
++        "test-process"
++    ),
++    syscall!(
+         "mknod",
+         133,
+         Partial,
+diff --git a/crates/ginux-init/src/main.rs b/crates/ginux-init/src/main.rs
+--- a/crates/ginux-init/src/main.rs
++++ b/crates/ginux-init/src/main.rs
+@@ -6076,10 +6076,68 @@
+                 0,
+                 &mut number as *mut _ as usize,
+             ) < 0
+-                || number == 0xffff
+             {
+                 native_fail(instance, pid, b"native requires the x86-64 syscall ABI");
+             }
++            // 0xffff is the filter's marker for a non-x86-64 entry, usually
++            // int 0x80. Those numbers are not the x86-64 map, so the call must
++            // not run. Skipping it used to kill the whole guest, which is how
++            // `docker version` took down the trial after sigaltstack worked.
++            if number == 0xffff {
++                write_all(b"GINUX_NATIVE: non-x86-64 entry host-pid=");
++                write_u64(host_pid as u64);
++                write_all(b" virtual-pid=");
++                write_u64(task.virtual_id.pid as u64);
++                write_all(b"\n");
++                let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
++                let got = ptrace(
++                    PTRACE_GETREGS,
++                    host_pid,
++                    0,
++                    registers.as_mut_ptr() as usize,
++                );
++                task.syscall = 0;
++                task.awaiting_exit = true;
++                task.override_exit = true;
++                task.override_result = -crate::supervisor::ENOSYS;
++                if got < 0 {
++                    // A compat entry can reject the 64-bit register block.
++                    // orig_rax is slot 15 and rax is slot 10 in user_regs_struct.
++                    const PTRACE_POKEUSER: usize = 6;
++                    let poked = ptrace(PTRACE_POKEUSER, host_pid, 15 * 8, usize::MAX);
++                    let poked_result = ptrace(
++                        PTRACE_POKEUSER,
++                        host_pid,
++                        10 * 8,
++                        (-crate::supervisor::ENOSYS) as usize,
++                    );
++                    write_all(b"GINUX_NATIVE: non-x86-64 getregs=");
++                    write_i64(got as i64);
++                    write_all(b" poke=");
++                    write_i64(poked as i64);
++                    write_all(b" result=");
++                    write_i64(poked_result as i64);
++                    write_all(b"\n");
++                    if poked < 0 || poked_result < 0 {
++                        native_fail(instance, pid, b"native foreign syscall skip failed");
++                    }
++                } else {
++                    let mut registers = unsafe { registers.assume_init() };
++                    write_all(b"GINUX_NATIVE: non-x86-64 syscall number=");
++                    write_u64(registers.orig_rax);
++                    write_all(b"\n");
++                    registers.orig_rax = u64::MAX;
++                    registers.rax = (-crate::supervisor::ENOSYS) as u64;
++                    if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0 {
++                        native_fail(instance, pid, b"native foreign syscall skip failed");
++                    }
++                }
++                tasks[task_index] = Some(task);
++                if ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0 {
++                    native_fail(instance, pid, b"native foreign syscall resume failed");
++                }
++                continue;
++            }
+             let mut registers = core::mem::MaybeUninit::<UserRegs>::uninit();
+             if ptrace(PTRACE_GETREGS, host_pid, 0, registers.as_mut_ptr() as usize) < 0 {
+                 native_fail(instance, pid, b"native register read failed");
+diff --git a/docs/abi-contract-coverage.md b/docs/abi-contract-coverage.md
+--- a/docs/abi-contract-coverage.md
++++ b/docs/abi-contract-coverage.md
+@@ -8,12 +8,12 @@
+ 
+ | Status | Operations |
+ |---|---:|
+-| complete | 24 |
+-| partial | 156 |
++| complete | 26 |
++| partial | 157 |
+ | denied | 1 |
+ | planned | 1 |
+ | out-of-scope | 1 |
+-| **Total** | **183** |
++| **Total** | **186** |
+ 
+ ## Versioned contract inputs
+ 
+@@ -116,9 +116,12 @@
+ | `syscall.setgroups` | syscall | 116 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setresuid` | syscall | 117 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setresgid` | syscall | 119 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.getpgid` | syscall | 121 | complete | emulate | no | virtual process group | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.getsid` | syscall | 124 | complete | emulate | no | virtual session | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.capget` | syscall | 125 | partial | mediate | no | virtual capability view | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.capset` | syscall | 126 | partial | mediate | no | authority reduction only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.rt_sigtimedwait` | syscall | 128 | partial | mediate | no | virtual signal state | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.sigaltstack` | syscall | 131 | partial | mediate | no | calling thread signal stack | `test-process` | x86-64 Linux ABI only |
+ | `syscall.mknod` | syscall | 133 | partial | mediate | no | FIFO only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.personality` | syscall | 135 | partial | mediate | no | bounded personality | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.statfs` | syscall | 137 | partial | mediate | no | instance path | `test-systemd` | x86-64 Linux ABI only |

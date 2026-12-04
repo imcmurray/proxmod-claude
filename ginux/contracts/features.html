@@ -1,0 +1,875 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ginux-claude features</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Literata:ital,opsz,wght@0,7..72,560;1,7..72,560&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --sheet: #dfe6ea;
+    --paper: #f7fafb;
+    --ink: #17202a;
+    --quiet: #3e4d59;
+    --rule: #c5d0d6;
+    --open: #0e6b4f;
+    --shut: #8f2d2d;
+    --kernel: #8d5a12;
+    --focus: #1d4e89;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--sheet); color: var(--ink); }
+  body {
+    margin: 0;
+    font-family: "Atkinson Hyperlegible", "Segoe UI", sans-serif;
+    font-size: 1.05rem;
+    line-height: 1.45;
+  }
+  .page { max-width: 72rem; margin: 0 auto; padding: 2.4rem 1.4rem 4rem; }
+  h1 {
+    margin: 0;
+    font-family: Literata, "Iowan Old Style", Palatino, serif;
+    font-weight: 560;
+    font-size: 2.5rem;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+  }
+  h2 {
+    margin: 0 0 0.4rem;
+    font-family: Literata, Palatino, serif;
+    font-weight: 560;
+    font-size: 1.45rem;
+  }
+  h3 {
+    margin: 0 0 0.45rem;
+    font-family: Literata, Palatino, serif;
+    font-weight: 560;
+    font-style: italic;
+    font-size: 1.2rem;
+  }
+  .lead {
+    max-width: 64ch;
+    margin: 0.8rem 0 0;
+    font-family: Literata, "Iowan Old Style", Palatino, serif;
+    font-size: 1.22rem;
+    line-height: 1.5;
+  }
+  .source { margin: 0.7rem 0 0; color: var(--quiet); max-width: 68ch; }
+  form.controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1.6rem 2.4rem;
+    align-items: flex-end;
+    margin: 1.8rem 0 0.6rem;
+  }
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 12rem; }
+  legend {
+    padding: 0;
+    margin: 0 0 0.35rem;
+    font-family: Literata, Palatino, serif;
+    font-style: italic;
+    color: var(--quiet);
+  }
+  .choices { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; }
+  label.choice { display: inline-flex; gap: 0.4rem; align-items: center; cursor: pointer; }
+  label.instance { display: flex; flex-direction: column; gap: 0.35rem; }
+  input[type="text"] {
+    font: inherit;
+    color: inherit;
+    background: var(--paper);
+    border: 1px solid var(--ink);
+    padding: 0.35rem 0.5rem;
+    width: 12rem;
+  }
+  button, input, label { font: inherit; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  .note {
+    max-width: 68ch;
+    margin: 0.8rem 0 1.2rem;
+    font-family: Literata, Palatino, serif;
+    font-style: italic;
+    color: var(--kernel);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--paper);
+  }
+  th, td {
+    text-align: left;
+    vertical-align: top;
+    padding: 0.85rem 0.9rem;
+    border-bottom: 1px solid var(--rule);
+  }
+  th { color: var(--quiet); font-weight: 400; }
+  td.state {
+    width: 9rem;
+    font-family: Literata, Palatino, serif;
+    font-style: italic;
+    font-size: 1.15rem;
+  }
+  td.feature { width: 16rem; font-weight: 700; }
+  td.count { width: 4.5rem; font-variant-numeric: tabular-nums; }
+  .open { color: var(--open); }
+  .shut { color: var(--shut); }
+  .kernel { color: var(--kernel); }
+  td.control { width: 11rem; }
+  .switch { display: flex; gap: 0.45rem; align-items: flex-start; }
+  .guestmark {
+    display: block;
+    margin-top: 0.15rem;
+    color: var(--quiet);
+    font-family: "Atkinson Hyperlegible", sans-serif;
+    font-style: normal;
+    font-size: 0.82rem;
+  }
+  .command, .decisions { margin-top: 2.2rem; max-width: 72rem; }
+  .command p, .decisions p { margin: 0 0 0.8rem; max-width: 68ch; }
+  .split {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.2rem;
+  }
+  pre {
+    margin: 0;
+    padding: 1rem 1.1rem;
+    background: var(--ink);
+    color: #e7eef2;
+    white-space: pre-wrap;
+    line-height: 1.4;
+  }
+  .actions { display: flex; flex-wrap: wrap; gap: 0.8rem; align-items: center; margin-top: 0.8rem; }
+  button {
+    background: transparent;
+    color: var(--ink);
+    border: 1px solid var(--ink);
+    padding: 0.45rem 0.75rem;
+    cursor: pointer;
+  }
+  button:hover { background: var(--ink); color: var(--sheet); }
+  button.primary { background: var(--ink); color: var(--sheet); }
+  button.primary:hover { background: var(--focus); border-color: var(--focus); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button:disabled:hover { background: transparent; color: var(--ink); }
+  button.primary:disabled:hover { background: var(--ink); color: var(--sheet); }
+  #copy-state, #apply-state { color: var(--quiet); }
+  @media (max-width: 720px) {
+    h1 { font-size: 2rem; }
+    .split { grid-template-columns: 1fr; }
+    table, thead, tbody, tr, th, td { display: block; }
+    thead {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+    }
+    tr { padding: 0.75rem 0.9rem; border-bottom: 1px solid var(--rule); }
+    td { border: 0; padding: 0.12rem 0; width: auto; }
+    td.feature { margin-top: 0.15rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <h1 id="title">ginux-claude</h1>
+  <p class="lead">A ledger of what this guest can do. The contract opens some of it. The kernel keeps the rest shut, and this page cannot change that.</p>
+  <p class="source" id="source">Reading the guest.</p>
+
+  <form class="controls" id="controls">
+    <fieldset>
+      <legend>Reading as</legend>
+      <div class="choices">
+        <label class="choice"><input type="radio" name="role" value="user" checked> User</label>
+        <label class="choice"><input type="radio" name="role" value="admin"> Admin</label>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Contract</legend>
+      <div class="choices" id="presets"></div>
+    </fieldset>
+    <label class="instance">Instance
+      <input id="instance" type="text" value="claude" autocomplete="off" spellcheck="false">
+    </label>
+  </form>
+  <p class="note" id="preset-note"></p>
+
+  <table>
+    <thead>
+      <tr>
+        <th>State</th>
+        <th>Feature</th>
+        <th>What it means</th>
+        <th class="admin-col">Admin</th>
+      </tr>
+    </thead>
+    <tbody id="ledger"></tbody>
+  </table>
+
+  <section class="decisions">
+    <h2>Decisions</h2>
+    <p id="decision-help">Reading this boot. Denied is a call the supervisor refused. Approved is a call it chose to record that succeeded. Allowed network connects are not in the log. Ordinary syscalls are not in the log. A start clears it.</p>
+    <div class="split">
+      <div>
+        <h3 class="shut">Denied</h3>
+        <table>
+          <thead><tr><th>Count</th><th>Decision</th><th>What it means</th></tr></thead>
+          <tbody id="denied"></tbody>
+        </table>
+      </div>
+      <div>
+        <h3 class="open">Approved</h3>
+        <table>
+          <thead><tr><th>Count</th><th>Decision</th><th>What it means</th></tr></thead>
+          <tbody id="approved"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="command">
+    <h2>Command</h2>
+    <p id="command-help"></p>
+    <pre id="command" aria-live="polite"></pre>
+    <div class="actions">
+      <button type="button" id="copy">Copy command</button>
+      <button type="button" id="apply" hidden>Apply to the guest</button>
+      <span id="copy-state"></span>
+      <span id="apply-state"></span>
+    </div>
+  </section>
+</div>
+<script>
+const PRESETS = {
+  tight: {
+    label: "Tight",
+    note: "The first trial. /etc and /usr stay closed. Outbound traffic is HTTPS and DNS.",
+    deny: ["/boot", "/etc", "/usr"],
+    wide: false,
+    maintenance: false
+  },
+  workbench: {
+    label: "Workbench",
+    note: "The contract on the trial guest. Package writes are open. Outbound is open. /boot stays closed.",
+    deny: ["/boot"],
+    wide: true,
+    maintenance: false
+  },
+  maintenance: {
+    label: "Maintenance",
+    note: "This is ginux unlock. It is wider than the workbench, and the kernel still refuses namespaces, chroot, and overlay mounts. ginux lock returns to the stored contract.",
+    deny: [],
+    wide: true,
+    maintenance: true
+  }
+};
+
+const state = {
+  role: "user",
+  preset: "workbench",
+  denyBoot: true,
+  denyEtc: false,
+  denyUsr: false,
+  wide: true,
+  maintenance: false,
+  instance: "claude",
+  touched: false
+};
+
+let guest = null;
+let applying = false;
+let armed = false;
+let armedAt = 0;
+let holdStatus = false;
+let ledgerSignature = "";
+
+const ledger = document.getElementById("ledger");
+const command = document.getElementById("command");
+const presetNote = document.getElementById("preset-note");
+const sourceLine = document.getElementById("source");
+const title = document.getElementById("title");
+const applyButton = document.getElementById("apply");
+const applyState = document.getElementById("apply-state");
+const copyState = document.getElementById("copy-state");
+
+function sameSwitches(left, right) {
+  return left.denyBoot === right.denyBoot
+    && left.denyEtc === right.denyEtc
+    && left.denyUsr === right.denyUsr
+    && left.wide === right.wide
+    && left.maintenance === right.maintenance;
+}
+
+function sameSet(left, right) {
+  if (left.length !== right.length) return false;
+  const sortedLeft = left.slice().sort();
+  const sortedRight = right.slice().sort();
+  return sortedLeft.every((value, index) => value === sortedRight[index]);
+}
+
+function denyList() {
+  const deny = [];
+  if (state.denyBoot) deny.push("/boot");
+  if (state.denyEtc) deny.push("/etc");
+  if (state.denyUsr) deny.push("/usr");
+  return deny;
+}
+
+function outboundList() {
+  return state.wide ? ["tcp:*", "udp:*"] : ["tcp:443", "udp:53"];
+}
+
+function matchPreset() {
+  const deny = denyList();
+  for (const [name, preset] of Object.entries(PRESETS)) {
+    if (preset.maintenance === state.maintenance && preset.wide === state.wide && sameSet(preset.deny, deny)) {
+      return name;
+    }
+  }
+  return "custom";
+}
+
+function applyPreset(name) {
+  const preset = PRESETS[name];
+  state.preset = name;
+  state.denyBoot = preset.deny.includes("/boot");
+  state.denyEtc = preset.deny.includes("/etc");
+  state.denyUsr = preset.deny.includes("/usr");
+  state.wide = preset.wide;
+  state.maintenance = preset.maintenance;
+  noteTouch();
+  paint();
+}
+
+function tomlArray(values) {
+  if (!values.length) return "[]";
+  return "[" + values.map((value) => '"' + value + '"').join(", ") + "]";
+}
+
+function instanceName() {
+  const raw = state.instance.trim();
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(raw) ? raw : "claude";
+}
+
+function commandText() {
+  const name = instanceName();
+  if (state.maintenance && matchPreset() === "maintenance") {
+    return [
+      "sudo ginux stop " + name,
+      "sudo ginux unlock " + name,
+      "sudo ginux start " + name
+    ].join("\n");
+  }
+  const sets = [
+    "contract.filesystem.deny=" + tomlArray(denyList()),
+    'contract.filesystem.write=["/"]',
+    'contract.filesystem.create=["/"]',
+    'contract.network.inbound=["tcp:*", "udp:*"]',
+    "contract.network.outbound=" + tomlArray(outboundList())
+  ];
+  const lines = ["sudo ginux stop " + name, "sudo ginux lock " + name, "sudo ginux set " + name + " \\"];
+  sets.forEach((entry, index) => {
+    const tail = index === sets.length - 1 ? "" : " \\";
+    lines.push("  --set '" + entry + "'" + tail);
+  });
+  lines.push("sudo ginux start " + name);
+  return lines.join("\n");
+}
+
+function guestToneFor(row) {
+  if (!guest || !state.touched) return "";
+  let tone = "";
+  if (row.key) {
+    const closed = row.closedWhenChecked ? guest[row.key] : !guest[row.key];
+    tone = closed ? "shut" : "open";
+  } else if (row.name === "Package writes") {
+    tone = !guest.denyEtc && !guest.denyUsr ? "open" : "shut";
+  } else if (row.name === "Outbound network") {
+    tone = guest.wide ? "open" : "shut";
+  }
+  if (!tone || tone === row.tone) return "";
+  return tone === "open" ? "On the guest: open" : "On the guest: shut";
+}
+
+function rows() {
+  const packagesOpen = !state.denyEtc && !state.denyUsr;
+  const items = [
+    {
+      tone: packagesOpen ? "open" : "shut",
+      word: packagesOpen ? "Open" : "Shut",
+      name: "Package writes",
+      text: packagesOpen
+        ? "dnf can update /usr and write host keys under /etc. openssh-server installed this way. /boot follows its own switch."
+        : "dnf cannot update the rpmdb while /etc or /usr is denied. The first trial failed here."
+    },
+    {
+      tone: state.wide ? "open" : "shut",
+      word: state.wide ? "Open" : "Shut",
+      name: "Outbound network",
+      text: state.wide
+        ? "Any TCP or UDP port may leave the guest. HTTP and HTTPS both returned 200. A curl from inside the guest to a port the guest itself published is still an outbound connect."
+        : "Only TCP 443 and UDP 53 may leave. Plain HTTP is denied. Clearing this list would allow every port, so the closed choice is these two rules."
+    },
+    {
+      tone: "open",
+      word: "Open",
+      name: "Inbound high ports",
+      text: "tcp:* and udp:* stay written out. An empty allow list means allow-all, so this page will not offer a switch that clears it. The guest may bind a high port on the VM address."
+    },
+    {
+      tone: "kernel",
+      word: "Kernel",
+      name: "Ports below 1024",
+      text: "The guest is uid 65534 and has no capabilities. Listening on 22, 80, or 443 returns EACCES no matter what the contract says. SSH is on 2222 for that reason."
+    },
+    {
+      tone: "open",
+      word: "Open",
+      name: "SSH",
+      text: "OpenSSH 9.9 listens on 2222 and accepts the trial pubkey. The login shell is bash, and an interactive session has job control. Dropbear on 2201 is recovery and is not a boot service. Neither is a contract switch."
+    },
+    {
+      tone: "shut",
+      word: "Shut",
+      name: "apt",
+      text: "This image is Rocky 10. apt is not installed, and the enabled repos do not contain it. There is no apt wrapper."
+    },
+    {
+      tone: "kernel",
+      word: "Kernel",
+      name: "Docker inside Ginux",
+      text: "unshare and chroot return “Function not implemented”. An overlay mount returns permission denied, so dockerd cannot run in this guest. On the trial VM, Debian’s dockerd is bind-mounted at /run/docker.sock. The guest pulled and ran hello-world through that socket. The socket is mode 666, so the API is open to every user on that VM. The official docker client is a Go binary. It prints a version. A syscall the supervisor cannot deny cleanly then kills the whole guest. Use the socket, not /opt/docker/docker, until that is fixed."
+    },
+    {
+      tone: "open",
+      word: "Open",
+      name: "code-server",
+      text: "The browser IDE is code-server on https://<vm-address>:8443. Apply starts it again after the guest comes back. It is not a contract switch and it is not a boot service."
+    },
+    {
+      tone: "kernel",
+      word: "Kernel",
+      name: "Namespaces and chroot",
+      text: "The syscall surface denies these before it reads namespace_create. Unlocking the contract does not enable them. That was checked from a logged-in SSH session."
+    },
+    {
+      tone: "kernel",
+      word: "Kernel",
+      name: "Real user ids",
+      text: "setuid changes the virtual id. id prints root. The kernel process stays uid 65534, and a path stat shows that uid. A mode 600 file owned by root on the VM is not readable in the guest."
+    }
+  ];
+  if (state.role === "admin") {
+    items.splice(1, 0,
+      switchRow("Keep /boot closed", "denyBoot", true, "Shut denies /boot. Open lets the guest write there."),
+      switchRow("Keep /etc closed", "denyEtc", true, "Shut closes host keys, /etc/passwd appends, and most package scriptlets."),
+      switchRow("Keep /usr closed", "denyUsr", true, "Shut closes the rpmdb. dnf cannot finish an install while /usr is denied."),
+      switchRow("Allow every outbound port", "wide", false, "Allow every port means tcp:* and udp:*. Limit outbound means TCP 443 and UDP 53.")
+    );
+  }
+  return items;
+}
+
+function switchRow(name, key, closedWhenChecked, text) {
+  const closed = closedWhenChecked ? state[key] : !state[key];
+  return {
+    tone: closed ? "shut" : "open",
+    word: closed ? "Shut" : "Open",
+    name,
+    text,
+    key,
+    closedWhenChecked
+  };
+}
+
+function actionLabel(row) {
+  const open = row.word === "Open";
+  if (row.key === "wide") return open ? "Limit outbound" : "Allow every port";
+  const path = row.key === "denyEtc" ? "/etc" : row.key === "denyUsr" ? "/usr" : "/boot";
+  return (open ? "Shut " : "Open ") + path;
+}
+
+function outboundWords(list) {
+  if (!list || !list.length) return "empty, which allows every port";
+  if (list.includes("tcp:*") && list.includes("udp:*")) return "every TCP and UDP port";
+  if (list.includes("tcp:443") && list.includes("udp:53") && list.length === 2) return "TCP 443 and UDP 53";
+  return list.join(", ");
+}
+
+function sourceText() {
+  if (!guest) return "Reading the guest.";
+  if (!guest.state) return "The live guest could not be read. The switches follow claude-node.toml.";
+  const running = guest.state === "running" ? "running" : guest.state;
+  const lock = guest.contract === "unlocked" ? "unlocked" : "locked";
+  let text = "The guest is " + running + " and the contract is " + lock + ". ";
+  if (guest.contract === "unlocked") {
+    text += "Unlock is in effect. The stored deny list is " + (guest.storedDeny.join(", ") || "empty") + ". ";
+  } else {
+    text += "Deny is " + (guest.storedDeny.join(", ") || "empty") + ". Outbound is " + outboundWords(guest.outbound) + ". ";
+  }
+  if (state.touched) text += "The switches are pending. The guest has not changed.";
+  else if (guest.representable) text += "The switches match the guest.";
+  else text += "The guest has a list these switches do not show.";
+  return text;
+}
+
+function applyBlockedReason() {
+  if (instanceName() !== "claude") return "Apply only changes the claude guest.";
+  if (applying) return "";
+  if (!guest) return "Still reading the guest.";
+  if (!state.touched) {
+    if (!guest.representable) {
+      return "Pick a preset or move a switch before Apply. Apply keeps only /boot, /etc, and /usr, and one of the two outbound lists. Inbound stays tcp:* and udp:*.";
+    }
+    return "These switches match the guest.";
+  }
+  return "";
+}
+
+function noteTouch() {
+  armed = false;
+  holdStatus = false;
+  copyState.textContent = "";
+  if (guest && guest.representable && sameSwitches(state, guest)) state.touched = false;
+  else state.touched = true;
+}
+
+function signature() {
+  return JSON.stringify({
+    role: state.role,
+    denyBoot: state.denyBoot,
+    denyEtc: state.denyEtc,
+    denyUsr: state.denyUsr,
+    wide: state.wide,
+    maintenance: state.maintenance,
+    touched: state.touched,
+    guestDenyBoot: guest && guest.denyBoot,
+    guestDenyEtc: guest && guest.denyEtc,
+    guestDenyUsr: guest && guest.denyUsr,
+    guestWide: guest && guest.wide,
+    guestMaintenance: guest && guest.maintenance
+  });
+}
+
+function paint() {
+  state.preset = matchPreset();
+  title.textContent = instanceName();
+  sourceLine.textContent = sourceText();
+  const preset = PRESETS[state.preset];
+  presetNote.textContent = preset
+    ? preset.note
+    : "Custom. Apply writes this stored contract and locks it. It does not unlock the instance.";
+  document.getElementById("command-help").textContent = state.role === "admin"
+    ? "Ginux will not change a contract while the guest is running. Apply stops it, writes these switches, and starts it. SSH drops until OpenSSH comes back. code-server is started again after that. The command is the same sequence."
+    : "An admin applies this from the page. That stops the guest, writes the switches, and starts it. The command is the same sequence, run on the VM.";
+  document.querySelectorAll(".admin-col").forEach((cell) => {
+    cell.hidden = state.role !== "admin";
+  });
+  const nextSignature = signature();
+  if (nextSignature !== ledgerSignature) {
+    ledgerSignature = nextSignature;
+    drawLedger();
+  }
+  command.textContent = commandText();
+  document.querySelectorAll('input[name="preset"]').forEach((input) => {
+    input.checked = input.value === state.preset;
+  });
+  applyButton.hidden = state.role !== "admin";
+  const reason = applyBlockedReason();
+  applyButton.disabled = applying || !!reason;
+  applyButton.classList.toggle("primary", !applyButton.disabled);
+  if (!armed && !applying) applyButton.textContent = "Apply to the guest";
+  if (!holdStatus && !applying && !armed && state.role === "admin") applyState.textContent = reason;
+  drawDecisions();
+}
+
+function drawLedger() {
+  ledger.replaceChildren();
+  rows().forEach((row) => {
+    const tr = document.createElement("tr");
+    const status = document.createElement("td");
+    status.className = "state " + row.tone;
+    status.textContent = row.word;
+    const markText = guestToneFor(row);
+    if (markText) {
+      const mark = document.createElement("span");
+      mark.className = "guestmark";
+      mark.textContent = markText;
+      status.append(mark);
+    }
+    tr.append(status, cell("feature", row.name), cell("detail", row.text));
+    const control = document.createElement("td");
+    control.className = "control";
+    if (state.role !== "admin") control.hidden = true;
+    if (row.key) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.key = row.key;
+      button.textContent = actionLabel(row);
+      button.addEventListener("click", () => {
+        state[row.key] = !state[row.key];
+        state.maintenance = false;
+        noteTouch();
+        paint();
+      });
+      control.append(button);
+    }
+    tr.append(control);
+    ledger.append(tr);
+  });
+}
+
+function drawDecisions() {
+  const audit = guest && guest.audit ? guest.audit : { denied: [], approved: [], dropped: false };
+  fillDecisionTable("denied", audit.denied, "Nothing denied in this boot’s log yet.");
+  fillDecisionTable("approved", audit.approved, "Nothing approved in this boot’s log yet.");
+  const help = document.getElementById("decision-help");
+  const denied = audit.denied_total || 0;
+  const approved = audit.approved_total || 0;
+  let text = "This boot’s log has " + denied + " denied and " + approved + " approved records. ";
+  text += "Denied is a call the supervisor refused. Approved is a call it chose to record that succeeded. ";
+  text += "Allowed network connects are not listed. Ordinary syscalls are not listed. A start clears the log.";
+  if (audit.dropped) text += " The per-syscall log hit its budget and was dropped.";
+  help.textContent = text;
+}
+
+function fillDecisionTable(id, rows, empty) {
+  const body = document.getElementById(id);
+  body.replaceChildren();
+  const list = rows && rows.length ? rows : [{ count: "", title: empty, detail: "" }];
+  list.forEach((row) => {
+    const tr = document.createElement("tr");
+    tr.append(cell("count", row.count === "" ? "" : String(row.count)), cell("feature", row.title));
+    const detail = document.createElement("td");
+    detail.textContent = row.detail || "";
+    tr.append(detail);
+    body.append(tr);
+  });
+}
+
+function cell(className, text) {
+  const td = document.createElement("td");
+  td.className = className;
+  td.textContent = text;
+  return td;
+}
+
+function buildPresets() {
+  const holder = document.getElementById("presets");
+  Object.entries(PRESETS).forEach(([name, preset]) => {
+    const label = document.createElement("label");
+    label.className = "choice";
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = "preset";
+    input.value = name;
+    input.addEventListener("change", () => applyPreset(name));
+    label.append(input, document.createTextNode(" " + preset.label));
+    holder.append(label);
+  });
+}
+
+function parseToml(text) {
+  const values = {};
+  let section = "";
+  let multi = false;
+  text.split(/\n/).forEach((raw) => {
+    if (multi) {
+      if (raw.includes('"""')) multi = false;
+      return;
+    }
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) return;
+    if (line.includes('"""')) {
+      multi = !line.endsWith('"""') || line.indexOf('"""') === line.lastIndexOf('"""');
+      return;
+    }
+    const header = line.match(/^\[([^\]]+)]$/);
+    if (header) {
+      section = header[1];
+      return;
+    }
+    const match = line.match(/^([A-Za-z0-9_]+)\s*=\s*(.+)$/);
+    if (!match) return;
+    const key = section ? section + "." + match[1] : match[1];
+    values[key] = parseValue(match[2].trim());
+  });
+  return values;
+}
+
+function parseValue(raw) {
+  if (raw.startsWith("[")) {
+    const end = raw.endsWith("]") ? raw.slice(1, -1) : raw.slice(1);
+    if (!end.trim()) return [];
+    return end.split(",").map((part) => part.trim().replace(/^"/, "").replace(/"$/, ""));
+  }
+  if (raw.startsWith('"') && raw.endsWith('"')) return raw.slice(1, -1);
+  return raw;
+}
+
+function guestFromLists(deny, outbound, inbound, contract) {
+  return guestSwitches({
+    state: "",
+    contract: contract || "locked",
+    deny: deny,
+    outbound: outbound,
+    inbound: inbound || ["tcp:*", "udp:*"],
+    audit: { denied: [], approved: [], denied_total: 0, approved_total: 0, dropped: false }
+  });
+}
+
+function guestSwitches(live) {
+  const deny = Array.isArray(live.deny) ? live.deny : [];
+  const outbound = Array.isArray(live.outbound) ? live.outbound : [];
+  const inbound = Array.isArray(live.inbound) ? live.inbound : [];
+  const extraDeny = deny.filter((path) => path !== "/boot" && path !== "/etc" && path !== "/usr");
+  const wideExact = outbound.includes("tcp:*") && outbound.includes("udp:*");
+  const tightExact = outbound.length === 2 && outbound.includes("tcp:443") && outbound.includes("udp:53");
+  const inboundNormal = inbound.length === 0 || (inbound.length === 2 && inbound.includes("tcp:*") && inbound.includes("udp:*"));
+  const unlocked = live.contract === "unlocked";
+  return {
+    state: live.state || "",
+    contract: live.contract || "",
+    denyBoot: unlocked ? false : deny.includes("/boot"),
+    denyEtc: unlocked ? false : deny.includes("/etc"),
+    denyUsr: unlocked ? false : deny.includes("/usr"),
+    wide: unlocked ? true : wideExact || outbound.length === 0,
+    maintenance: unlocked,
+    extraDeny: extraDeny,
+    storedDeny: deny.slice(),
+    outbound: outbound,
+    inbound: inbound,
+    representable: unlocked || (extraDeny.length === 0 && (wideExact || tightExact) && inboundNormal),
+    audit: live.audit || { denied: [], approved: [], denied_total: 0, approved_total: 0, dropped: false },
+    auditBytes: live.audit_bytes || 0
+  };
+}
+
+function adopt(next) {
+  state.denyBoot = next.denyBoot;
+  state.denyEtc = next.denyEtc;
+  state.denyUsr = next.denyUsr;
+  state.wide = next.wide;
+  state.maintenance = next.maintenance;
+  state.touched = false;
+  armed = false;
+}
+
+function applyFile(values) {
+  const deny = values["contract.filesystem.deny"];
+  const outbound = values["contract.network.outbound"];
+  const inbound = values["contract.network.inbound"];
+  if (!Array.isArray(deny) || !Array.isArray(outbound)) return;
+  if (guest && guest.state) return;
+  guest = guestFromLists(deny, outbound, inbound, "locked");
+  guest.state = "";
+  adopt(guest);
+  sourceLine.textContent = "The live guest could not be read. The switches follow claude-node.toml.";
+}
+
+document.getElementById("controls").addEventListener("submit", (event) => event.preventDefault());
+document.getElementById("controls").addEventListener("change", (event) => {
+  if (event.target.name === "role") {
+    state.role = event.target.value;
+    armed = false;
+    paint();
+  }
+});
+document.getElementById("instance").addEventListener("input", (event) => {
+  state.instance = event.target.value;
+  armed = false;
+  paint();
+});
+document.getElementById("copy").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(command.textContent);
+    copyState.textContent = "Copied.";
+  } catch (error) {
+    copyState.textContent = "Select the command and copy it.";
+  }
+});
+applyButton.addEventListener("click", () => {
+  if (applyButton.disabled) return;
+  if (!armed) {
+    armed = true;
+    armedAt = Date.now();
+    applyButton.textContent = "Stop the guest and apply";
+    applyState.textContent = "SSH and code-server drop until the start returns. Click again to apply.";
+    return;
+  }
+  if (Date.now() - armedAt < 600) return;
+  armed = false;
+  doApply();
+});
+
+async function doApply() {
+  applying = true;
+  applyButton.disabled = true;
+  applyState.textContent = "Stopping the guest. SSH and code-server drop until this finishes.";
+  try {
+    const response = await fetch("/api/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        instance: "claude",
+        maintenance: state.maintenance && matchPreset() === "maintenance",
+        deny: denyList(),
+        wide: state.wide
+      })
+    });
+    const body = await response.json();
+    if (!response.ok || !body.ok) throw new Error(body.error || "Apply failed.");
+    guest = guestSwitches(body);
+    adopt(guest);
+    let message = "Applied. The guest is " + (guest.state || "back") + ".";
+    if (body.code_server === "200") message += " code-server answered.";
+    else message += " code-server did not answer healthz.";
+    holdStatus = true;
+    applyState.textContent = message;
+  } catch (error) {
+    holdStatus = true;
+    applyState.textContent = error.message || "Apply failed.";
+  } finally {
+    applying = false;
+    paint();
+  }
+}
+
+async function refresh() {
+  if (applying) return;
+  try {
+    const response = await fetch("/api/state", { cache: "no-store" });
+    if (!response.ok) throw new Error("unread");
+    const live = await response.json();
+    const next = guestSwitches(live);
+    const wasTouched = state.touched;
+    guest = next;
+    if (!wasTouched) adopt(next);
+    paint();
+  } catch (error) {
+    if (!guest) sourceLine.textContent = "The guest could not be read.";
+  }
+}
+
+buildPresets();
+paint();
+refresh();
+setInterval(refresh, 3000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
+fetch("claude-node.toml")
+  .then((response) => response.ok ? response.text() : Promise.reject(new Error("missing")))
+  .then((text) => {
+    applyFile(parseToml(text));
+    paint();
+  })
+  .catch(() => {});
+</script>
+</body>
+</html>

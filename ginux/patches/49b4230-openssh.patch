@@ -1,0 +1,455 @@
+Subject: [local] let stock OpenSSH finish a pubkey login
+
+Apply after patches/49b4230-sigaltstack.patch, on Ginux 49b4230.
+
+chroot (161) returns 0 and does not change the process root. The
+guest is host uid 65534 with no CAP_SYS_CHROOT, and OpenSSH exits
+if the call returns ENOSYS. getgroups (115) returns the virtual
+group list. setitimer (38), listxattr (194), and llistxattr (195)
+are mediated. newfstatat and statx rewrite uid and gid only when
+the on-disk uid is 65534, so a real uid 0 file is left alone.
+socket(AF_NETLINK, ..., NETLINK_AUDIT) returns EPROTONOSUPPORT.
+Rocky sshd treats that as "no audit support" and continues. A
+successful audit socket followed by EPERM is fatal while the
+monitor virtual uid is 0. No kernel audit record is written.
+
+--- a/crates/ginux-core/src/lib.rs
++++ b/crates/ginux-core/src/lib.rs
+@@ -14,6 +14,7 @@
+ pub const SYS_SETGID: u64 = 106;
+ pub const SYS_SETREUID: u64 = 113;
+ pub const SYS_SETREGID: u64 = 114;
++pub const SYS_GETGROUPS: u64 = 115;
+ pub const SYS_SETGROUPS: u64 = 116;
+ pub const SYS_SETRESUID: u64 = 117;
+ pub const SYS_SETRESGID: u64 = 119;
+@@ -85,8 +86,9 @@
+         };
+     }
+     let action = match syscall {
+-        63 | 92 | 93 | 94 | 109 | 112 | 121 | 124 | 153 | 165 | 166 | 260 | SYS_GETPRIORITY
++        63 | 92 | 93 | 94 | 109 | 112 | 121 | 124 | 153 | 161 | 165 | 166 | 260 | SYS_GETPRIORITY
+         | SYS_SETPRIORITY | SYS_GETTID | SYS_SETUID | SYS_SETGID | SYS_SETREUID | SYS_SETREGID
++        | SYS_GETGROUPS
+         | SYS_SETGROUPS | SYS_SETRESUID | SYS_SETRESGID | SYS_REBOOT => Action::Emulate,
+         7
+         | 15
+@@ -96,6 +98,7 @@
+         | 25
+         | 32
+         | 33
++        | 38
+         | 56
+         | 57
+         | 58
+@@ -125,6 +128,8 @@
+         | 157
+         | 190
+         | 193
++        | 194
++        | 195
+         | 128
+         | 133
+         | 135
+@@ -222,12 +227,13 @@
+             | SYS_SETGID
+             | SYS_SETREUID
+             | SYS_SETREGID
++            | SYS_GETGROUPS
+             | SYS_SETGROUPS
+             | SYS_SETRESUID
+             | SYS_SETRESGID
+     ) {
+         BalancedSurface::VirtualIdentity
+-    } else if matches!(syscall, 193 | SYS_READLINKAT) {
++    } else if matches!(syscall, 193 | 194 | 195 | SYS_READLINKAT) {
+         BalancedSurface::ImageRead
+     } else if matches!(
+         syscall,
+@@ -235,6 +241,7 @@
+             | 24
+             | 32
+             | 33
++            | 38
+             | 56
+             | 57
+             | 58
+@@ -460,6 +467,14 @@
+         assert_eq!(decide_balanced(131).action, Action::Mediate);
+         assert_eq!(decide_systemd(131, true).action, Action::Mediate);
+         assert!(balanced_arguments_allowed(131, 0x1000, 0, 0));
++        // OpenSSH arms the login grace timer and its privsep child chroots.
++        // setitimer is a real timer. chroot cannot change the root of a
++        // capability-less guest, so the call is acknowledged instead.
++        assert_eq!(decide_systemd(38, true).action, Action::Mediate);
++        assert_eq!(decide_systemd(SYS_GETGROUPS, true).action, Action::Emulate);
++        assert_eq!(decide_systemd(161, true).action, Action::Emulate);
++        assert_eq!(decide_systemd(194, true).action, Action::Mediate);
++        assert_eq!(decide_systemd(195, true).action, Action::Mediate);
+         assert_eq!(decide_balanced(0).action, Action::Mediate);
+         assert_eq!(decide_balanced(SYS_GETPID).action, Action::Emulate);
+         assert_eq!(balanced_identity_result(SYS_GETUID), Some(0));
+--- a/crates/ginux-contract/src/lib.rs
++++ b/crates/ginux-contract/src/lib.rs
+@@ -387,6 +387,14 @@
+         "test-systemd"
+     ),
+     syscall!(
++        "setitimer",
++        38,
++        Partial,
++        Action::Mediate,
++        "interval timer",
++        "test-process"
++    ),
++    syscall!(
+         "getpid",
+         39,
+         Complete,
+@@ -867,6 +875,14 @@
+         "test-systemd"
+     ),
+     syscall!(
++        "getgroups",
++        115,
++        Partial,
++        Action::Emulate,
++        "virtual credentials only",
++        "test-systemd"
++    ),
++    syscall!(
+         "setgroups",
+         116,
+         Partial,
+@@ -1011,6 +1027,14 @@
+         "test-systemd"
+     ),
+     syscall!(
++        "chroot",
++        161,
++        Partial,
++        Action::Emulate,
++        "acknowledged, process root unchanged",
++        "test-systemd"
++    ),
++    syscall!(
+         "mount",
+         165,
+         Partial,
+@@ -1059,6 +1083,22 @@
+         "test-systemd"
+     ),
+     syscall!(
++        "listxattr",
++        194,
++        Partial,
++        Action::Mediate,
++        "path extended attributes",
++        "test-systemd"
++    ),
++    syscall!(
++        "llistxattr",
++        195,
++        Partial,
++        Action::Mediate,
++        "path extended attributes",
++        "test-systemd"
++    ),
++    syscall!(
+         "flistxattr",
+         196,
+         Partial,
+--- a/crates/ginux-init/src/main.rs
++++ b/crates/ginux-init/src/main.rs
+@@ -38,7 +38,8 @@
+     exit_process, install_trace_filter, line, managed_host_identity, ptrace, read_tracee_word,
+     standard_stream_refusal, stopped, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5,
+     syscall6, virtual_sysinfo, wait, write_all, write_i64, write_u64, UserRegs, AT_FDCWD,
+-    CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF, ECHILD, EINVAL, EMFILE, ENOSYS, EPERM, ESRCH,
++    CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, EBADF, ECHILD, EINVAL, EMFILE, ENOSYS, EPERM,
++    EPROTONOSUPPORT, ESRCH,
+     O_RDONLY, O_RDWR, PR_SET_NO_NEW_PRIVS, PTRACE_CONT, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK,
+     PTRACE_EVENT_SECCOMP, PTRACE_GETEVENTMSG, PTRACE_GETREGS, PTRACE_KILL, PTRACE_O_EXITKILL,
+     PTRACE_O_TRACEEXEC, PTRACE_O_TRACEFORK, PTRACE_O_TRACESECCOMP, PTRACE_O_TRACESYSGOOD,
+@@ -3415,6 +3416,8 @@
+     pending_recvmsg: usize,
+     pending_peercred: usize,
+     pending_stat: usize,
++    pending_fstatat: usize,
++    pending_statx: usize,
+     close_range_first: i64,
+     close_range_last: i64,
+     syscall: u64,
+@@ -5674,6 +5677,8 @@
+         pending_recvmsg: 0,
+         pending_peercred: 0,
+         pending_stat: 0,
++        pending_fstatat: 0,
++        pending_statx: 0,
+         close_range_first: -1,
+         close_range_last: -1,
+         syscall: 0,
+@@ -5904,6 +5909,8 @@
+                 pending_recvmsg: 0,
+                 pending_peercred: 0,
+                 pending_stat: 0,
++                pending_fstatat: 0,
++                pending_statx: 0,
+                 close_range_first: -1,
+                 close_range_last: -1,
+                 syscall: 0,
+@@ -6570,6 +6577,39 @@
+                 }
+                 task.pending_stat = 0;
+             }
++            if task.pending_fstatat != 0 {
++                if registers.rax as i64 == 0 {
++                    let view = processes.view(task.virtual_id).unwrap_or_else(|_| {
++                        native_fail(instance, pid, b"native fstatat identity failed")
++                    });
++                    if !native_rewrite_host_stat_identity(
++                        host_pid,
++                        task.pending_fstatat,
++                        28,
++                        view.credentials.uid,
++                        view.credentials.gid,
++                    ) {
++                        native_fail(instance, pid, b"native fstatat identity translation failed");
++                    }
++                }
++                task.pending_fstatat = 0;
++            }
++            if task.pending_statx != 0 {
++                if registers.rax as i64 == 0 {
++                    let view = processes.view(task.virtual_id).unwrap_or_else(|_| {
++                        native_fail(instance, pid, b"native statx identity failed")
++                    });
++                    if !native_rewrite_statx_identity(
++                        host_pid,
++                        task.pending_statx,
++                        view.credentials.uid,
++                        view.credentials.gid,
++                    ) {
++                        native_fail(instance, pid, b"native statx identity translation failed");
++                    }
++                }
++                task.pending_statx = 0;
++            }
+             if task.syscall == 41 && registers.rax as i64 >= 0 && task.pending_socket_type != 0 {
+                 let Some(slot) = task.socket_fds.iter_mut().find(|entry| entry.fd < 0) else {
+                     native_fail(instance, pid, b"native socket descriptor table full");
+@@ -6737,6 +6777,29 @@
+         }
+         let shared_network =
+             mode == 3 && instance.config().network_backend == NetworkBackend::Shared;
++        // Rocky OpenSSH audits the key exchange from the monitor, whose
++        // virtual uid is 0. socket(AF_NETLINK, …, NETLINK_AUDIT) succeeds,
++        // then the send fails with EPERM because this guest has no
++        // CAP_AUDIT_WRITE. sshd treats that as fatal("cannot write into
++        // audit"). EPROTONOSUPPORT is the errno sshd already accepts as
++        // "this kernel has no audit support." Nothing is written to the
++        // kernel audit log. AF_NETLINK is 16. NETLINK_AUDIT is 9.
++        if mode == 3 && syscall == 41 && registers.rdi == 16 && registers.rdx == 9 {
++            write_all(b"emulate surface=audit-netlink result=-");
++            write_u64(EPROTONOSUPPORT as u64);
++            write_all(b"\n");
++            registers.orig_rax = u64::MAX;
++            task.awaiting_exit = true;
++            task.override_exit = true;
++            task.override_result = -EPROTONOSUPPORT;
++            tasks[task_index] = Some(task);
++            if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++            {
++                native_fail(instance, pid, b"native audit netlink refusal failed");
++            }
++            continue;
++        }
+         let socket_table_full =
+             shared_network && syscall == 41 && !task.socket_fds.iter().any(|entry| entry.fd < 0);
+         if shared_network && syscall == 41 && !socket_table_full {
+@@ -8309,6 +8372,23 @@
+                     native_fail(instance, pid, b"native uname emulation failed");
+                 }
+             }
++            Action::Emulate if mode == 3 && syscall == 161 => {
++                // OpenSSH's privilege-separation child calls chroot on
++                // /usr/share/empty.sshd and exits if the kernel returns
++                // ENOSYS. This guest is host uid 65534 with no capabilities,
++                // so a real chroot is refused. Acknowledge the call. The
++                // process root does not change.
++                write_all(b"emulate surface=virtual-chroot result=0\n");
++                registers.orig_rax = u64::MAX;
++                task.awaiting_exit = true;
++                task.override_exit = true;
++                task.override_result = 0;
++                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++                {
++                    native_fail(instance, pid, b"native virtual chroot failed");
++                }
++            }
+             Action::Emulate if mode == 3 && matches!(syscall, 165 | 166) => {
+                 let proc_mount = tracee_string_equals(host_pid, registers.rdi as usize, b"proc")
+                     && tracee_string_equals(host_pid, registers.rdx as usize, b"proc");
+@@ -8492,6 +8572,47 @@
+                     native_fail(instance, pid, b"native virtual setpgid failed");
+                 }
+             }
++            Action::Emulate if mode == 3 && syscall == ginux_core::SYS_GETGROUPS => {
++                let view = processes.view(task.virtual_id).unwrap_or_else(|_| {
++                    native_fail(instance, pid, b"native getgroups view failed")
++                });
++                let groups = view.credentials.groups();
++                let size = registers.rdi as i64;
++                let result = if size < 0 {
++                    -EINVAL
++                } else if size == 0 || groups.is_empty() {
++                    groups.len() as i64
++                } else if (size as usize) < groups.len() {
++                    -EINVAL
++                } else {
++                    let mut encoded = [0u8; ginux_process::MAX_GROUPS * 4];
++                    for (index, group) in groups.iter().enumerate() {
++                        let start = index * 4;
++                        encoded[start..start + 4].copy_from_slice(&group.to_ne_bytes());
++                    }
++                    if write_tracee_bytes(
++                        host_pid,
++                        registers.rsi as usize,
++                        &encoded[..groups.len() * 4],
++                    ) {
++                        groups.len() as i64
++                    } else {
++                        -EFAULT
++                    }
++                };
++                write_all(b"emulate surface=virtual-getgroups result=");
++                write_i64(result);
++                write_all(b"\n");
++                registers.orig_rax = u64::MAX;
++                task.awaiting_exit = true;
++                task.override_exit = true;
++                task.override_result = result;
++                if ptrace(PTRACE_SETREGS, host_pid, 0, &registers as *const _ as usize) < 0
++                    || ptrace(PTRACE_SYSCALL, host_pid, 0, 0) < 0
++                {
++                    native_fail(instance, pid, b"native virtual getgroups failed");
++                }
++            }
+             Action::Emulate
+                 if mode == 3
+                     && matches!(
+@@ -9573,6 +9694,12 @@
+                 if mode == 3 && syscall == 5 {
+                     task.pending_stat = registers.rsi as usize;
+                 }
++                if mode == 3 && syscall == 262 {
++                    task.pending_fstatat = registers.rdx as usize;
++                }
++                if mode == 3 && syscall == 332 {
++                    task.pending_statx = registers.r8 as usize;
++                }
+                 if mode == 3 && syscall == ginux_core::SYS_PIDFD_OPEN {
+                     let selected = registers.rdi as u32;
+                     let target_host_pid = if selected == task.virtual_id.pid {
+@@ -11626,6 +11753,38 @@
+     true
+ }
+ 
++fn native_rewrite_host_stat_identity(
++    tracee_pid: usize,
++    address: usize,
++    uid_offset: usize,
++    uid: u32,
++    gid: u32,
++) -> bool {
++    // Guest-created files are host uid 65534. Show the caller its virtual
++    // identity for those. A real uid, including the OpenSSH empty directory
++    // owned by uid 0, is left alone.
++    let mut current = [0u8; 4];
++    if !read_tracee_bytes(
++        tracee_pid,
++        address.saturating_add(uid_offset),
++        &mut current,
++    ) {
++        return false;
++    }
++    if u32::from_ne_bytes(current) != 65534 {
++        return true;
++    }
++    let mut identity = [0u8; 8];
++    identity[..4].copy_from_slice(&uid.to_ne_bytes());
++    identity[4..].copy_from_slice(&gid.to_ne_bytes());
++    write_tracee_bytes(tracee_pid, address.saturating_add(uid_offset), &identity)
++}
++
++fn native_rewrite_statx_identity(tracee_pid: usize, address: usize, uid: u32, gid: u32) -> bool {
++    // struct statx stores stx_uid and stx_gid at byte offsets 20 and 24.
++    native_rewrite_host_stat_identity(tracee_pid, address, 20, uid, gid)
++}
++
+ fn native_rewrite_stat_identity(tracee_pid: usize, address: usize, uid: u32, gid: u32) -> bool {
+     // x86-64 struct stat stores st_uid and st_gid at byte offsets 28 and 32.
+     let mut identity = [0u8; 8];
+--- a/docs/abi-contract-coverage.md
++++ b/docs/abi-contract-coverage.md
+@@ -9,11 +9,11 @@
+ | Status | Operations |
+ |---|---:|
+ | complete | 26 |
+-| partial | 157 |
++| partial | 162 |
+ | denied | 1 |
+ | planned | 1 |
+ | out-of-scope | 1 |
+-| **Total** | **186** |
++| **Total** | **191** |
+ 
+ ## Versioned contract inputs
+ 
+@@ -53,6 +53,7 @@
+ | `syscall.madvise` | syscall | 28 | partial | mediate | no | managed mapping | `test-runtime` | x86-64 Linux ABI only |
+ | `syscall.dup` | syscall | 32 | complete | mediate | no | instance descriptor | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.dup2` | syscall | 33 | complete | mediate | no | instance descriptor | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.setitimer` | syscall | 38 | partial | mediate | no | interval timer | `test-process` | x86-64 Linux ABI only |
+ | `syscall.getpid` | syscall | 39 | complete | emulate | no | virtual identity | `test-process` | x86-64 Linux ABI only |
+ | `syscall.socket` | syscall | 41 | partial | mediate | no | configured families and protocols | `test-gate975-network` | x86-64 Linux ABI only |
+ | `syscall.connect` | syscall | 42 | partial | mediate | no | egress policy | `test-gate975-network` | x86-64 Linux ABI only |
+@@ -113,6 +114,7 @@
+ | `syscall.setsid` | syscall | 112 | partial | emulate | no | virtual session | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setreuid` | syscall | 113 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setregid` | syscall | 114 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.getgroups` | syscall | 115 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setgroups` | syscall | 116 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setresuid` | syscall | 117 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.setresgid` | syscall | 119 | partial | emulate | no | virtual credentials only | `test-systemd` | x86-64 Linux ABI only |
+@@ -131,12 +133,15 @@
+ | `syscall.vhangup` | syscall | 153 | partial | emulate | no | virtual console | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.prctl` | syscall | 157 | partial | mediate | no | cataloged commands | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.arch_prctl` | syscall | 158 | partial | mediate | no | TLS operations | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.chroot` | syscall | 161 | partial | emulate | no | acknowledged, process root unchanged | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.mount` | syscall | 165 | partial | emulate | no | systemd virtual mount subset | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.umount2` | syscall | 166 | partial | emulate | no | systemd virtual unmount subset | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.reboot` | syscall | 169 | partial | emulate | no | instance shutdown only | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.gettid` | syscall | 186 | complete | emulate | no | virtual identity | `test-process` | x86-64 Linux ABI only |
+ | `syscall.fsetxattr` | syscall | 190 | partial | mediate | no | instance descriptor | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.fgetxattr` | syscall | 193 | partial | mediate | no | instance descriptor | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.listxattr` | syscall | 194 | partial | mediate | no | path extended attributes | `test-systemd` | x86-64 Linux ABI only |
++| `syscall.llistxattr` | syscall | 195 | partial | mediate | no | path extended attributes | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.flistxattr` | syscall | 196 | partial | mediate | no | instance descriptor | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.fremovexattr` | syscall | 199 | partial | mediate | no | instance descriptor | `test-systemd` | x86-64 Linux ABI only |
+ | `syscall.futex` | syscall | 202 | partial | mediate | no | non-PI operations | `test-process` | x86-64 Linux ABI only |
+--- a/crates/ginux-init/src/supervisor.rs
++++ b/crates/ginux-init/src/supervisor.rs
+@@ -75,6 +75,10 @@ pub const EACCES: i64 = 13;
+ pub const EINVAL: i64 = 22;
+ pub const EMFILE: i64 = 24;
+ pub const ENOSYS: i64 = 38;
++/// `socket(AF_NETLINK, …, NETLINK_AUDIT)` refusal. Rocky OpenSSH treats
++/// this errno from `audit_open` as "the kernel has no audit support" and
++/// continues. `EPERM` is fatal for a monitor whose virtual uid is 0.
++pub const EPROTONOSUPPORT: i64 = 93;
+ pub const VIRTUAL_PID: u64 = 4242;
+ pub const SIG_BLOCK: usize = 0;
+ pub const SIGINT: usize = 2;

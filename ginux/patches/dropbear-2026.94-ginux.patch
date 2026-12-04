@@ -1,0 +1,37 @@
+--- a/src/svr-auth.c	2026-07-23 11:00:00.000000000 +0000
++++ b/src/svr-auth.c	2026-11-13 16:08:04.490450334 +0000
+@@ -503,14 +503,14 @@
+ 
+ 	/* We can only change uid/gid as root ... */
+ 	if (getuid() == 0) {
+-
+-		if ((setgid(ses.authstate.pw_gid) < 0) ||
+-			(initgroups(ses.authstate.pw_name, 
+-						ses.authstate.pw_gid) < 0)) {
++		/* Skip initgroups(). This static build has no NSS modules, and
++		 * initgroups() raises SIGFPE inside the Ginux guest. setgid is enough:
++		 * the kernel uid stays 65534 either way. */
++		if (setgid(ses.authstate.pw_gid) < 0) {
+ 			dropbear_exit("Error changing user group");
+ 		}
+ 
+-#if DROPBEAR_SVR_DROP_PRIVS
++#if DROPBEAR_SVR_DROP_PRIVS && 0
+ 		/* Retain utmp saved group so that wtmp/utmp can be written */
+ 		if (utmp_gid(&svr_ses.utmp_gid) == DROPBEAR_SUCCESS) {
+ 			/* Set saved gid to utmp so that it can be
+
+--- a/src/svr-authpubkey.c	2026-07-23 11:00:00.000000000 +0000
++++ b/src/svr-authpubkey.c	2026-11-13 16:07:07.946285193 +0000
+@@ -618,8 +618,10 @@
+ 		return DROPBEAR_FAILURE;
+ 	}
+ 	/* check ownership - user or root only*/
++	/* Ginux guest processes are host uid 65534. stat is not rewritten. */
+ 	if (filestat.st_uid != ses.authstate.pw_uid
+-			&& filestat.st_uid != 0) {
++			&& filestat.st_uid != 0
++			&& filestat.st_uid != 65534) {
+ 		badperm = 1;
+ 		TRACE(("wrong ownership"))
+ 	}

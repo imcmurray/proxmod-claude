@@ -1,8 +1,9 @@
 #!/bin/sh
 # Run inside the claude guest as root: sh /root/bootstrap-closer.sh
 # Brings the tested Node layout up, then attempts the same Claude Code
-# installer agentic.sh uses. chmod is denied in this guest, so binaries are
-# started through the dynamic linker. /usr and /etc stay read-only.
+# installer agentic.sh uses. chmod is often denied, so binaries may be
+# started through the dynamic linker. libatomic is unpacked under /opt so
+# this still works when /usr is denied. The workbench contract denies only /boot.
 set -eu
 
 node_version=v26.13.1
@@ -21,8 +22,7 @@ run_elf() {
     binary=$1
     shift
     # tar often creates the file already mode 0755, then chmod is denied.
-    # The binary is executable and still needs libatomic, which is not on
-    # the default loader path because /usr is not writable.
+    # libatomic is unpacked under /opt/lib. The image does not ship it.
     LD_LIBRARY_PATH="/opt/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export LD_LIBRARY_PATH
     if [ -x "$binary" ]; then
@@ -177,9 +177,12 @@ This is a Ginux Rocky guest on a trial VM, not the Ubuntu LXC from agentic.sh.
 - Working directory: /project
 - User: root
 - Node is the linux-x64 tarball under /opt, started through the dynamic linker
-- Writes under /etc and /usr are denied
-- HTTPS is allowed. HTTP is denied
-- Docker, apt, dnf, code-server, and SSH into this guest are not set up
+- dnf can install packages. apt is not in this Rocky image. The recipe denies /boot. The running deny list is whatever the ledger last applied. On 2026-11-14 that list was empty, and a write under /boot was not re-tested after that
+- HTTP and HTTPS are both allowed
+- SSH is OpenSSH on port 2222, pubkey only. The login shell is the shell field in /etc/passwd. root uses /bin/bash. An interactive bash has job control. Dropbear on 2201 is the recovery listener and is not a boot service. sshd comes back on ginux start. code-server does not
+- Docker is the VM daemon through /run/docker.sock. Do not run the official docker client; it kills this guest
+- Browser IDE, when code-server.sh has been run: https://<vm-lan-address>:8443
+- The contract ledger is ginux/contracts/features.html, served from the workstation by contracts/ledger.py. A user can read the boundaries and the denied-versus-approved log. An admin button names the next change, such as Shut /boot. Apply stops the guest, writes that change, and starts code-server again
 CLAUDEMD
 
 marker='# ginux-trial-path'
@@ -213,6 +216,10 @@ for rc in /root/.bashrc /root/.bash_profile; do
     fi
     printf '\n%s\n' "$block" >> "$rc"
 done
+
+if [ -f /root/code-server.sh ]; then
+    sh /root/code-server.sh || printf '%s\n' 'CODE_SERVER_FAILED'
+fi
 
 printf '%s\n' 'BOOTSTRAP_DONE'
 printf '%s\n' 'Open a new login, or run: . /root/.bash_profile'
