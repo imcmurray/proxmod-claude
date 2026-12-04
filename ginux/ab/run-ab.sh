@@ -18,11 +18,11 @@ export CLAUDE_BIN=${CLAUDE_BIN:-$(readlink -f "$(command -v claude)")}
 mkdir -p $GINUX_WORK
 [ -e $GINUX_WORK/docker.bin ] || cp -L "$(command -v docker)" $GINUX_WORK/docker.bin
 [ -e $GINUX_WORK/int80 ] || gcc -static -o $GINUX_WORK/int80 $here/int80.c
-one() {
+boot() {
   unshare -Urm --map-auto --propagation private --pid --fork --kill-child \
-    bash $here/inner.sh $GINUX_WORK $bin $probe 2>&1 |
-    grep -aE 'PROBE|EXIT|failed reason|Claude Code|^v[0-9]' | tr '\n' '|'; echo
+    bash $here/inner.sh $GINUX_WORK $bin $probe 2>&1
 }
-if [ "$n" = 1 ]; then one | tr '|' '\n'; else
+one() { boot | grep -aE 'PROBE|EXIT|failed reason|Claude Code|^v[0-9]' | tr '\n' '|'; echo; }
+if [ "$n" = 1 ]; then boot; echo "--- guest stderr ($GINUX_WORK/audit.$(basename $bin).$probe)"; cat $GINUX_WORK/audit.$(basename $bin).$probe; else
   for i in $(seq $n); do one; done | sort | uniq -c | sed "s|^|$(basename $bin) $probe |"
 fi

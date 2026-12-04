@@ -1,6 +1,9 @@
 #!/bin/bash
 # Runs inside `unshare -Urm --map-auto --pid`. Do not run directly; see run-ab.sh.
-# usage: inner.sh WORK RUNTIME PROBE   (env: GINUX_ROOTFS_TAR, NODE_BIN, CLAUDE_BIN)
+# usage: inner.sh WORK RUNTIME PROBE
+# env: GINUX_ROOTFS_TAR, NODE_BIN, CLAUDE_BIN, GINUX_TIMEOUT (seconds, default 60)
+# Files in WORK/extra/ are copied to /opt/extra in the guest. The host's
+# resolv.conf is copied in, since the guest shares the host network.
 set -u; W=$1; bin=$2; probe=$3; here=$(cd "$(dirname "$0")" && pwd); R=$W/rootfs
 if [ ! -e $R/.ready ]; then
  mkdir -p $R
@@ -15,7 +18,9 @@ if [ ! -e $R/.ready ]; then
  chown -R 65534:65534 $R; mkdir $R/rootowned; touch $R/.ready
 fi
 cp $here/probes/$probe.sh $R/probe.sh; cp $W/docker.bin $R/opt/docker; cp $W/int80 $R/opt/int80
-chmod 755 $R/probe.sh $R/opt/*; chown 65534:65534 $R/probe.sh; chmod 1777 $R/tmp
+rm -rf $R/opt/extra; [ -d $W/extra ] && cp -r $W/extra $R/opt/extra && chown -R 65534:65534 $R/opt/extra
+cp -L /etc/resolv.conf $R/etc/resolv.conf
+chmod 755 $R/probe.sh $R/opt/docker $R/opt/int80; chown 65534:65534 $R/probe.sh; chmod 1777 $R/tmp
 for d in null zero random urandom; do mount --bind /dev/$d $R/dev/$d; done
-cd /; timeout -k 5 60 $bin native $here/probe.toml $R configured 2>$W/audit.$(basename $bin).$probe </dev/null
+cd /; timeout -k 5 ${GINUX_TIMEOUT:-60} $bin native $here/probe.toml $R configured 2>$W/audit.$(basename $bin).$probe </dev/null
 echo "EXIT=$?"

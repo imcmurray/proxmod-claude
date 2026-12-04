@@ -256,3 +256,43 @@ Ownership was run, not inferred: on `55de288` a file owned by host uid 65534 sho
 - The order for a port against `55de288`: console table first, preferably as `EMFILE` to the guest instead of a guest-fatal error, then `sigaltstack` and the `int 0x80` error, then the OpenSSH set. Leave the allowance out unless Node with JIT is required.
 - The verdict stands: keep `agentic.sh`. chmod, useradd, the pty console, and a Docker engine are still missing.
 
+## Install tests, 2026-12-03
+
+These tests used the same harness, with `p-chmod`, `p-npm`, and `p-installer`, a fresh guest tree for each run, and the network live. Node v26.14.0 came from the official tarball, checked against `SHASUMS256.txt`. The installer was a reviewed copy of `https://claude.ai/install.sh`. Claude 2.1.336 was installed both ways.
+
+### Permissions
+
+| Route | `old-patched` and `new-stock` alike |
+|---|---|
+| `chmod` command (`fchmodat`) | `ENOSYS` |
+| `fchmodat` with a directory descriptor | `ENOSYS` |
+| Path-form `chmod(2)` (Python `os.chmod`, Node `fs.chmod`) | works |
+| `fchmod` | `EPERM` |
+| `install -m` | fails |
+| `cp` of an executable | works and runs |
+| `tar` extract | exit 2 with one "Cannot change mode" per entry, but files are created with their modes |
+
+Rocky ships `/usr/bin`, `/usr/lib64`, and others as 555. Guest root is an unprivileged host uid without a DAC override, so it cannot write there. Path-form `chmod` can add the owner write bit (14 directories). `dnf install` still fails with "Error unpacking rpm package", even after that. Downloading the package with `dnf install --downloadonly` and unpacking it with `rpm2archive | tar` works. The image has no `xz` or `cpio`.
+
+### Results
+
+| Route | `old-patched` | `new-fd` | `new-wx-fd` |
+|---|---|---|---|
+| Node tarball, `node`, `npm` | works | works (`--jitless`) | works |
+| `npm install -g` with postinstall | SIGSEGV in postinstall | same | same |
+| `npm install -g --ignore-scripts`, binary linked by hand | `claude --version` runs, then once `native clone interrupted` at exit | runs | runs |
+| Official installer as shipped | | fails at `chmod +x` (`ENOSYS`) | |
+| Official installer with a Python `chmod` shim | runs | runs, 5/5 | installs, then `native register read failed` at exit |
+
+`new-stock` dies with "native console descriptor table full" during the installer.
+
+The postinstall crash is `process.report.getReport()`, which `install.cjs` calls to detect musl. It segfaults Node on every build. On `55de288`, `os.networkInterfaces()` also fails, with errno 97 (`EAFNOSUPPORT`). The old build returned interfaces. On the new builds `npm prefix -g` is `/`, not `/usr/local`, so global packages go under `/usr`. `process.execPath` reads as the bare `node` on every build.
+
+### What this changes
+
+On `55de288` with only the console table raised, the supported install works: `curl https://claude.ai/install.sh | bash` succeeds if `chmod` is a shim around path-form `chmod(2)`. It needs no W+X allowance, no Node, and no writes under `/usr`. The npm route needs four workarounds and is not worth carrying.
+
+The revisit condition "install without guest `chmod` or `/usr` writes" is half met. The installer works as long as `chmod` is shimmed. Packages still cannot be installed with `dnf`.
+
+Keep the shim rather than patching `fchmodat`: the earlier decision not to chase `fchmodat` stands, and the shim makes it unnecessary. The `getReport` segfault and the `networkInterfaces` errno are worth one upstream issue each, after a search of the tracker, if the npm route is ever needed.
+

@@ -19,9 +19,27 @@ set `GINUX_ROOTFS_TAR`), subuid/subgid ranges for `--map-auto`, host `node`,
 git-ignored) holds the guest tree, the copied test binaries, and the stderr of
 each run as `audit.<runtime>.<probe>`.
 
-Node and Claude run from host copies (`/opt/n`, `/opt/claude`) so no install
-happens inside the guest. Every probe is `--version`-sized: nothing logs in,
-opens a TUI, or touches the network.
+Node and Claude run from host copies (`/opt/n`, `/opt/claude`), except in
+the install probes. Every probe ends at `--version`: nothing logs in or opens
+a TUI. `GINUX_TIMEOUT` (seconds, default 60) bounds each boot; the install
+probes need about 900. A single run prints the guest's stderr after its stdout.
+
+The guest tree persists between runs, and the install probes change it. Reset
+it between builds:
+
+    unshare -Ur --map-auto rm -rf "$GINUX_WORK/rootfs"
+
+## Install probes
+
+They read `$GINUX_WORK/extra/`, copied to `/opt/extra` in the guest, and use
+the network, which the guest shares with the host.
+
+- `p-npm` needs `extra/node.tar.gz`: the official `node-vX-linux-x64.tar.gz`,
+  checked against its `SHASUMS256.txt`. The image has no `xz`. Touch
+  `extra/jitless` for builds without the W+X allowance.
+- `p-installer` needs `extra/install.sh`: a copy of `https://claude.ai/install.sh`
+  that you have read. Touch `extra/chmod-shim` to put a Python `chmod` first on
+  PATH.
 
 ## Probes
 
@@ -33,6 +51,9 @@ opens a TUI, or touches the network.
 | `p-nodekids` | Node spawning 30 children |
 | `p-pthread` | Node crypto threadpool |
 | `p-docker` | Docker client `--version` (Go, needs `sigaltstack`) |
+| `p-chmod` | coreutils `chmod`, Python `chmod`/`fchmod`/`fchmodat`, `install -m`, copying an executable |
+| `p-npm` | Node from tarball, `libatomic`, `npm install -g @anthropic-ai/claude-code`, then `claude --version` |
+| `p-installer` | the official installer, then `~/.local/bin/claude --version` |
 | `p-int80` | a 32-bit `int 0x80` syscall from `int80.c` |
 | `probe-all` | free, chmod, tar, ownership, useradd, `cp -a`, high fds, Node, Claude in one boot |
 
